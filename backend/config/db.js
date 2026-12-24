@@ -16,7 +16,11 @@ const connectDB = async () => {
 
   try {
     if (!cachedPromise) {
-      cachedPromise = mongoose.connect(uri, { autoIndex: true });
+      cachedPromise = mongoose.connect(uri, {
+        autoIndex: true,
+        serverSelectionTimeoutMS: 8000,
+        connectTimeoutMS: 8000,
+      });
     }
     const conn = await cachedPromise;
     if (!process.env.VERCEL) {
