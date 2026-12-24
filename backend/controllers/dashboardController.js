@@ -1,15 +1,6 @@
-const Employee = require('../models/Employee');
-const Attendance = require('../models/Attendance');
-const Task = require('../models/Task');
-const DailyWorkReport = require('../models/DailyWorkReport');
+const { query, mapEmployee, mapAttendance, mapTask, mapReport } = require('../utils/pgStore');
 const { EMPLOYEE_STATUS, ATTENDANCE_STATUS, TASK_STATUS, SHOP_LOCATIONS, SHOP_GPS, SHOPS, ROLES } = require('../config/constants');
-const {
-  formatDateISO,
-  addDays,
-  getDateRangeArray,
-  getMonthRange,
-  getWorkingDaysInRange,
-} = require('../utils/dateUtils');
+const { formatDateISO, addDays, getDateRangeArray, getMonthRange, getWorkingDaysInRange } = require('../utils/dateUtils');
 const { computeTaskProductivity } = require('../utils/reportDataService');
 const { getScopedShop } = require('../middleware/auth');
 
@@ -23,26 +14,54 @@ const getMDDashboard = async (req, res, next) => {
     const effectiveEnd = monthRange.endDate > today ? today : monthRange.endDate;
     const workingDaysInMonth = getWorkingDaysInRange(monthRange.startDate, effectiveEnd).length || 1;
 
-    const empFilter = { status: EMPLOYEE_STATUS.ACTIVE };
-    if (scopedShop) empFilter.shop = scopedShop;
+    const empParams = [EMPLOYEE_STATUS.ACTIVE];
+    const empWhere = scopedShop ? 'WHERE status = $1 AND shop = $2' : 'WHERE status = $1';
+    if (scopedShop) empParams.push(scopedShop);
 
-    const employees = await Employee.find(empFilter).sort({ employeeId: 1 }).lean();
-    const empObjectIds = employees.map((e) => e._id);
+    const empRes = await query(`SELECT * FROM employees ${empWhere} ORDER BY employee_id ASC`, empParams);
+    const employees = empRes.rows.map(mapEmployee);
+    const empIds = employees.map((e) => e._id);
 
-    const [todayAtt, todayReps, tasks30, reports30, monthTasks, monthReps] = await Promise.all([
-      Attendance.find({ employee: { $in: empObjectIds }, date: today }).lean(),
-      DailyWorkReport.find({ employee: { $in: empObjectIds }, reportDate: today })
-        .populate('employee', 'employeeId name department shop')
-        .lean(),
-      Task.find({ employee: { $in: empObjectIds }, assignedDate: { $gte: thirtyDaysAgo, $lte: today } }).lean(),
-      DailyWorkReport.find({ employee: { $in: empObjectIds }, reportDate: { $gte: thirtyDaysAgo, $lte: today } }).lean(),
-      Task.find({ employee: { $in: empObjectIds }, assignedDate: { $gte: monthRange.startDate, $lte: today } }).lean(),
-      DailyWorkReport.find({ employee: { $in: empObjectIds }, reportDate: { $gte: monthRange.startDate, $lte: today } }).lean(),
-    ]);
+    const [todayAttRes, todayRepRes, tasks30Res, reports30Res, monthTasksRes, monthRepsRes] = empIds.length
+      ? await Promise.all([
+          query('SELECT * FROM attendances WHERE employee_id = ANY($1) AND date = $2', [empIds, today]),
+          query(
+            `SELECT r.*, e.id AS e_id, e.employee_id AS e_emp_id, e.name AS e_name, e.department AS e_dept, e.shop AS e_shop
+             FROM daily_work_reports r JOIN employees e ON r.employee_id = e.id
+             WHERE r.employee_id = ANY($1) AND r.report_date = $2`,
+            [empIds, today]
+          ),
+          query('SELECT * FROM tasks WHERE employee_id = ANY($1) AND assigned_date >= $2 AND assigned_date <= $3', [
+            empIds,
+            thirtyDaysAgo,
+            today,
+          ]),
+          query('SELECT * FROM daily_work_reports WHERE employee_id = ANY($1) AND report_date >= $2 AND report_date <= $3', [
+            empIds,
+            thirtyDaysAgo,
+            today,
+          ]),
+          query('SELECT * FROM tasks WHERE employee_id = ANY($1) AND assigned_date >= $2 AND assigned_date <= $3', [
+            empIds,
+            monthRange.startDate,
+            today,
+          ]),
+          query('SELECT * FROM daily_work_reports WHERE employee_id = ANY($1) AND report_date >= $2 AND report_date <= $3', [
+            empIds,
+            monthRange.startDate,
+            today,
+          ]),
+        ])
+      : [{ rows: [] }, { rows: [] }, { rows: [] }, { rows: [] }, { rows: [] }, { rows: [] }];
 
-    const empIds = new Set(employees.map((e) => String(e._id)));
-    const activeTodayAtt = todayAtt.filter((a) => empIds.has(String(a.employee)));
-    const activeTodayReps = todayReps.filter((r) => empIds.has(String(r.employee?._id || r.employee)));
+    const activeTodayAtt = todayAttRes.rows.map((a) => mapAttendance(a));
+    const activeTodayReps = todayRepRes.rows.map((r) =>
+      mapReport(r, { _id: r.e_id, employeeId: r.e_emp_id, name: r.e_name, department: r.e_dept, shop: r.e_shop })
+    );
+    const tasks30 = tasks30Res.rows.map((t) => mapTask(t));
+    const reports30 = reports30Res.rows.map((r) => mapReport(r));
+    const monthTasks = monthTasksRes.rows.map((t) => mapTask(t));
+    const monthReps = monthRepsRes.rows.map((r) => mapReport(r));
 
     const presentStatuses = [
       ATTENDANCE_STATUS.PRESENT,
@@ -54,7 +73,6 @@ const getMDDashboard = async (req, res, next) => {
     const lateCount = activeTodayAtt.filter((a) => a.status === ATTENDANCE_STATUS.LATE).length;
     const absentCount = Math.max(0, employees.length - presentCount);
 
-    // Per-shop location breakdown for MD / Admin visibility
     const shopMap = new Map();
     employees.forEach((emp) => {
       const sh = emp.shop || 'Unassigned';
@@ -72,32 +90,29 @@ const getMDDashboard = async (req, res, next) => {
       }
       const entry = shopMap.get(sh);
       entry.totalEmployees += 1;
-      const att = activeTodayAtt.find((a) => String(a.employee) === String(emp._id));
+      const att = activeTodayAtt.find((a) => a.employee === emp._id);
       if (att && presentStatuses.includes(att.status)) {
         entry.present += 1;
         if (att.status === ATTENDANCE_STATUS.LATE) entry.late += 1;
       } else {
         entry.absent += 1;
       }
-      if (activeTodayReps.some((r) => String(r.employee?._id || r.employee) === String(emp._id))) {
+      if (activeTodayReps.some((r) => (r.employee?._id || r.employee) === emp._id)) {
         entry.reportsSubmitted += 1;
       }
     });
     const shopBreakdown = Array.from(shopMap.values());
 
-    const submittedEmpIds = new Set(activeTodayReps.map((r) => String(r.employee?._id || r.employee)));
-    const notSubmittedEmployees = employees.filter((e) => !submittedEmpIds.has(String(e._id)));
+    const submittedEmpIds = new Set(activeTodayReps.map((r) => r.employee?._id || r.employee));
+    const notSubmittedEmployees = employees.filter((e) => !submittedEmpIds.has(e._id));
 
-    // Overall current month task counts (real MongoDB data)
     const completedTasks = monthTasks.filter((t) => t.status === TASK_STATUS.COMPLETED).length;
     const pendingTasks = monthTasks.filter((t) => t.status === TASK_STATUS.PENDING).length;
     const inProgressTasks = monthTasks.filter((t) => t.status === TASK_STATUS.IN_PROGRESS).length;
 
-    // 1. Employee-wise productivity chart (task-based, NOT login duration!)
     const employeeProductivity = employees.map((emp) => {
-      const key = String(emp._id);
-      const eTasks = monthTasks.filter((t) => String(t.employee) === key);
-      const eReps = monthReps.filter((r) => String(r.employee) === key);
+      const eTasks = monthTasks.filter((t) => t.employee === emp._id);
+      const eReps = monthReps.filter((r) => r.employee === emp._id);
       const completed = eTasks.filter((t) => t.status === TASK_STATUS.COMPLETED).length;
       const inProgress = eTasks.filter((t) => t.status === TASK_STATUS.IN_PROGRESS).length;
       const pending = eTasks.filter((t) => t.status === TASK_STATUS.PENDING).length;
@@ -123,14 +138,12 @@ const getMDDashboard = async (req, res, next) => {
       };
     });
 
-    // 2. Daily task completion chart (last 7 days)
-    const last7Dates = getDateRangeArray(sevenDaysAgo, today);
-    const dailyTaskChart = last7Dates.map((d) => {
+    const dailyTaskChart = getDateRangeArray(sevenDaysAgo, today).map((d) => {
       const dayTasks = tasks30.filter((t) => t.assignedDate === d);
       const dayReps = reports30.filter((r) => r.reportDate === d);
       return {
         date: d,
-        label: d.slice(5), // MM-DD
+        label: d.slice(5),
         completed: dayTasks.filter((t) => t.status === TASK_STATUS.COMPLETED).length,
         inProgress: dayTasks.filter((t) => t.status === TASK_STATUS.IN_PROGRESS).length,
         pending: dayTasks.filter((t) => t.status === TASK_STATUS.PENDING).length,
@@ -138,7 +151,6 @@ const getMDDashboard = async (req, res, next) => {
       };
     });
 
-    // 3. Weekly performance chart (last 4 weeks)
     const weeklyPerformance = [];
     for (let w = 3; w >= 0; w -= 1) {
       const wEnd = addDays(today, -w * 7);
@@ -148,18 +160,16 @@ const getMDDashboard = async (req, res, next) => {
       const comp = wTasks.filter((t) => t.status === TASK_STATUS.COMPLETED).length;
       const inp = wTasks.filter((t) => t.status === TASK_STATUS.IN_PROGRESS).length;
       const pend = wTasks.filter((t) => t.status === TASK_STATUS.PENDING).length;
-      const rate = wTasks.length ? Math.round((comp / wTasks.length) * 100) : 0;
       weeklyPerformance.push({
         week: `Wk ${4 - w} (${wStart.slice(5)})`,
         completed: comp,
         inProgress: inp,
         pending: pend,
         reportsSubmitted: wReps.length,
-        completionRate: rate,
+        completionRate: wTasks.length ? Math.round((comp / wTasks.length) * 100) : 0,
       });
     }
 
-    // 4. Monthly performance chart (last 6 months)
     const monthlyPerformance = [];
     const baseDate = new Date();
     for (let m = 5; m >= 0; m -= 1) {
@@ -167,10 +177,22 @@ const getMDDashboard = async (req, res, next) => {
       const start = formatDateISO(new Date(d.getFullYear(), d.getMonth(), 1));
       const end = formatDateISO(new Date(d.getFullYear(), d.getMonth() + 1, 0));
       const label = d.toLocaleString('en-IN', { month: 'short' });
-      const [mTasks, mReps] = await Promise.all([
-        Task.find({ employee: { $in: empObjectIds }, assignedDate: { $gte: start, $lte: end } }).select('status').lean(),
-        DailyWorkReport.countDocuments({ employee: { $in: empObjectIds }, reportDate: { $gte: start, $lte: end } }),
-      ]);
+      const [mTasksRes, mRepsRes] = empIds.length
+        ? await Promise.all([
+            query('SELECT status FROM tasks WHERE employee_id = ANY($1) AND assigned_date >= $2 AND assigned_date <= $3', [
+              empIds,
+              start,
+              end,
+            ]),
+            query('SELECT COUNT(*)::int AS cnt FROM daily_work_reports WHERE employee_id = ANY($1) AND report_date >= $2 AND report_date <= $3', [
+              empIds,
+              start,
+              end,
+            ]),
+          ])
+        : [{ rows: [] }, { rows: [{ cnt: 0 }] }];
+
+      const mTasks = mTasksRes.rows;
       const comp = mTasks.filter((t) => t.status === TASK_STATUS.COMPLETED).length;
       const pend = mTasks.filter((t) => t.status === TASK_STATUS.PENDING).length;
       const inp = mTasks.filter((t) => t.status === TASK_STATUS.IN_PROGRESS).length;
@@ -179,7 +201,7 @@ const getMDDashboard = async (req, res, next) => {
         completed: comp,
         inProgress: inp,
         pending: pend,
-        reportsSubmitted: mReps,
+        reportsSubmitted: mRepsRes.rows[0]?.cnt || 0,
         completionRate: mTasks.length ? Math.round((comp / mTasks.length) * 100) : 0,
       });
     }
@@ -228,20 +250,49 @@ const getEmployeeDashboard = async (req, res, next) => {
     const effectiveEnd = monthRange.endDate > today ? today : monthRange.endDate;
     const expectedDays = getWorkingDaysInRange(monthRange.startDate, effectiveEnd).length || 1;
 
-    const [employee, todayAtt, todayReport, monthAtt, monthTasks, recentReports, monthReportCount, weekTasks] = await Promise.all([
-      Employee.findById(employeeId).lean(),
-      Attendance.findOne({ employee: employeeId, date: today }).lean(),
-      DailyWorkReport.findOne({ employee: employeeId, reportDate: today }).lean(),
-      Attendance.find({ employee: employeeId, date: { $gte: monthRange.startDate, $lte: today } }).lean(),
-      Task.find({ employee: employeeId, assignedDate: { $gte: monthRange.startDate, $lte: today } }).lean(),
-      DailyWorkReport.find({ employee: employeeId })
-        .populate('managerReviewedBy', 'fullName')
-        .sort({ reportDate: -1 })
-        .limit(7)
-        .lean(),
-      DailyWorkReport.countDocuments({ employee: employeeId, reportDate: { $gte: monthRange.startDate, $lte: today } }),
-      Task.find({ employee: employeeId, assignedDate: { $gte: sevenDaysAgo, $lte: today } }).lean(),
-    ]);
+    const [empRes, todayAttRes, todayRepRes, monthAttRes, monthTasksRes, recentRepsRes, monthRepCntRes, weekTasksRes] =
+      await Promise.all([
+        query('SELECT * FROM employees WHERE id = $1', [employeeId]),
+        query('SELECT * FROM attendances WHERE employee_id = $1 AND date = $2', [employeeId, today]),
+        query('SELECT * FROM daily_work_reports WHERE employee_id = $1 AND report_date = $2', [employeeId, today]),
+        query('SELECT * FROM attendances WHERE employee_id = $1 AND date >= $2 AND date <= $3', [
+          employeeId,
+          monthRange.startDate,
+          today,
+        ]),
+        query('SELECT * FROM tasks WHERE employee_id = $1 AND assigned_date >= $2 AND assigned_date <= $3', [
+          employeeId,
+          monthRange.startDate,
+          today,
+        ]),
+        query(
+          `SELECT r.*, u.full_name AS reviewer_name FROM daily_work_reports r
+           LEFT JOIN users u ON r.manager_reviewed_by = u.id
+           WHERE r.employee_id = $1 ORDER BY r.report_date DESC LIMIT 7`,
+          [employeeId]
+        ),
+        query('SELECT COUNT(*)::int AS cnt FROM daily_work_reports WHERE employee_id = $1 AND report_date >= $2 AND report_date <= $3', [
+          employeeId,
+          monthRange.startDate,
+          today,
+        ]),
+        query('SELECT * FROM tasks WHERE employee_id = $1 AND assigned_date >= $2 AND assigned_date <= $3', [
+          employeeId,
+          sevenDaysAgo,
+          today,
+        ]),
+      ]);
+
+    const employee = mapEmployee(empRes.rows[0]);
+    const todayAtt = mapAttendance(todayAttRes.rows[0]);
+    const todayReport = mapReport(todayRepRes.rows[0]);
+    const monthAtt = monthAttRes.rows.map((a) => mapAttendance(a));
+    const monthTasks = monthTasksRes.rows.map((t) => mapTask(t));
+    const recentReports = recentRepsRes.rows.map((r) =>
+      mapReport(r, null, r.reviewer_name ? { _id: r.manager_reviewed_by, fullName: r.reviewer_name } : null)
+    );
+    const monthReportCount = monthRepCntRes.rows[0]?.cnt || 0;
+    const weekTasks = weekTasksRes.rows.map((t) => mapTask(t));
 
     const completed = monthTasks.filter((t) => t.status === TASK_STATUS.COMPLETED).length;
     const inProgress = monthTasks.filter((t) => t.status === TASK_STATUS.IN_PROGRESS).length;
@@ -270,13 +321,12 @@ const getEmployeeDashboard = async (req, res, next) => {
     res.json({
       success: true,
       date: today,
-      shopScope: scopedShop || 'All Shops',
       employee,
       todayAttendance: todayAtt,
       todayReport,
       summary: {
         presentDays: monthAtt.filter(
-          (a) => a.status === ATTENDANCE_STATUS.PRESENT || a.status === ATTENDANCE_STATUS.HALF_DAY
+          (a) => a.status === ATTENDANCE_STATUS.PRESENT || a.status === ATTENDANCE_STATUS.LATE || a.status === ATTENDANCE_STATUS.HALF_DAY
         ).length,
         workingDays: expectedDays,
         completedTasks: completed,
@@ -300,15 +350,23 @@ const getShopLocations = async (req, res, next) => {
     const isMD = req.user.role === ROLES.MD;
     const targetShops = isMD ? SHOPS : [req.user.shop].filter(Boolean);
 
-    const empFilter = { status: EMPLOYEE_STATUS.ACTIVE };
-    if (!isMD && req.user.shop) empFilter.shop = req.user.shop;
+    const empParams = [EMPLOYEE_STATUS.ACTIVE];
+    const empWhere = !isMD && req.user.shop ? 'WHERE status = $1 AND shop = $2' : 'WHERE status = $1';
+    if (!isMD && req.user.shop) empParams.push(req.user.shop);
 
-    const employees = await Employee.find(empFilter).lean();
+    const empRes = await query(`SELECT * FROM employees ${empWhere}`, empParams);
+    const employees = empRes.rows.map(mapEmployee);
     const empIds = employees.map((e) => e._id);
-    const [todayAtt, todayReps] = await Promise.all([
-      Attendance.find({ employee: { $in: empIds }, date: today }).lean(),
-      DailyWorkReport.find({ employee: { $in: empIds }, reportDate: today }).lean(),
-    ]);
+
+    const [attRes, repRes] = empIds.length
+      ? await Promise.all([
+          query('SELECT * FROM attendances WHERE employee_id = ANY($1) AND date = $2', [empIds, today]),
+          query('SELECT * FROM daily_work_reports WHERE employee_id = ANY($1) AND report_date = $2', [empIds, today]),
+        ])
+      : [{ rows: [] }, { rows: [] }];
+
+    const todayAtt = attRes.rows.map((a) => mapAttendance(a));
+    const todayReps = repRes.rows.map((r) => mapReport(r));
 
     const presentStatuses = [
       ATTENDANCE_STATUS.PRESENT,
@@ -320,13 +378,11 @@ const getShopLocations = async (req, res, next) => {
     const list = SHOPS.map((shopName, idx) => {
       const inScope = isMD || targetShops.includes(shopName);
       const shopEmps = inScope ? employees.filter((e) => e.shop === shopName) : [];
-      const shopAtt = shopEmps.map((e) => todayAtt.find((a) => String(a.employee) === String(e._id))).filter(Boolean);
+      const shopAtt = shopEmps.map((e) => todayAtt.find((a) => a.employee === e._id)).filter(Boolean);
       const present = shopAtt.filter((a) => presentStatuses.includes(a.status)).length;
       const late = shopAtt.filter((a) => a.status === ATTENDANCE_STATUS.LATE).length;
       const absent = Math.max(0, shopEmps.length - present);
-      const reportsSubmitted = shopEmps.filter((e) =>
-        todayReps.some((r) => String(r.employee) === String(e._id))
-      ).length;
+      const reportsSubmitted = shopEmps.filter((e) => todayReps.some((r) => r.employee === e._id)).length;
 
       return {
         code: `SH-0${idx + 1}`,

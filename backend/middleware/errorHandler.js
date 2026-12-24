@@ -14,13 +14,10 @@ const errorHandler = (err, req, res, next) => {
     message = `Invalid ${err.path}: ${err.value}`;
   }
 
-  // Mongoose duplicate key
-  if (err.code === 11000) {
+  // PostgreSQL / Mongoose duplicate key
+  if (err.code === 11000 || err.code === '23505') {
     statusCode = 409;
-    const fields = Object.keys(err.keyPattern || {});
-    message = fields.length
-      ? `A record with this ${fields.join(' + ')} already exists.`
-      : 'Duplicate record already exists.';
+    message = 'A record with this unique value already exists.';
   }
 
   // Mongoose validation error

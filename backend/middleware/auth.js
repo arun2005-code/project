@@ -1,5 +1,5 @@
 const jwt = require('jsonwebtoken');
-const User = require('../models/User');
+const { findUserWithEmployee } = require('../utils/pgStore');
 const { ROLES } = require('../config/constants');
 
 const protect = async (req, res, next) => {
@@ -17,7 +17,7 @@ const protect = async (req, res, next) => {
     }
 
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    const user = await User.findById(decoded.id).populate('employee');
+    const user = await findUserWithEmployee({ id: decoded.id });
 
     if (!user) {
       return res.status(401).json({
@@ -25,6 +25,8 @@ const protect = async (req, res, next) => {
         message: 'Account associated with this token no longer exists.',
       });
     }
+
+    delete user.password;
 
     if (!user.isActive) {
       return res.status(403).json({

@@ -1,9 +1,6 @@
 const path = require('path');
 const fs = require('fs');
-const DailyWorkReport = require('../models/DailyWorkReport');
-const Employee = require('../models/Employee');
-const Task = require('../models/Task');
-const Attendance = require('../models/Attendance');
+const { newId, query, mapReport, mapEmployee } = require('../utils/pgStore');
 const {
   ROLES,
   TASK_STATUS,
@@ -36,34 +33,19 @@ const parseTaskArray = (raw) => {
   }
 };
 
-/**
- * Syncs the submitted report's task lists into the Tasks collection so
- * dashboard metrics, Pending Tasks reports, and PDF analytics stay in lockstep.
- */
-const syncReportTasks = async ({ report, employeeId, userId, reportDate, completed, pending, inProgress }) => {
-  // Remove previously auto-linked tasks for this report before recreating cleanly
-  await Task.deleteMany({ report: report._id });
+const syncReportTasks = async ({ reportId, employeeId, userId, reportDate, completed, pending, inProgress }) => {
+  await query('DELETE FROM tasks WHERE report_id = $1', [reportId]);
 
   const createBatch = async (items, status) => {
     const results = [];
     for (const item of items) {
-      const doc = await Task.create({
-        employee: employeeId,
-        report: report._id,
-        title: item.title,
-        description: item.description,
-        priority: item.priority,
-        status,
-        assignedDate: reportDate,
-        completedAt: status === TASK_STATUS.COMPLETED ? new Date() : null,
-        createdBy: userId,
-      });
-      results.push({
-        title: item.title,
-        description: item.description,
-        priority: item.priority,
-        taskRef: doc._id,
-      });
+      const tid = newId();
+      await query(
+        `INSERT INTO tasks (id, employee_id, report_id, title, description, priority, status, assigned_date, completed_at, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        [tid, employeeId, reportId, item.title, item.description, item.priority, status, reportDate, status === TASK_STATUS.COMPLETED ? new Date() : null, userId]
+      );
+      results.push({ title: item.title, description: item.description, priority: item.priority, taskRef: tid });
     }
     return results;
   };
@@ -74,10 +56,10 @@ const syncReportTasks = async ({ report, employeeId, userId, reportDate, complet
     createBatch(inProgress, TASK_STATUS.IN_PROGRESS),
   ]);
 
-  report.tasksCompleted = syncedCompleted;
-  report.tasksPending = syncedPending;
-  report.workInProgress = syncedInProgress;
-  await report.save();
+  await query(
+    `UPDATE daily_work_reports SET tasks_completed=$1, tasks_pending=$2, work_in_progress=$3, updated_at=NOW() WHERE id=$4`,
+    [JSON.stringify(syncedCompleted), JSON.stringify(syncedPending), JSON.stringify(syncedInProgress), reportId]
+  );
 };
 
 const submitDailyReport = async (req, res, next) => {
@@ -110,41 +92,58 @@ const submitDailyReport = async (req, res, next) => {
       uploadedAt: new Date(),
     }));
 
-    let report = await DailyWorkReport.findOne({ employee: employeeId, reportDate });
-    const isUpdate = Boolean(report);
+    const existingRes = await query('SELECT * FROM daily_work_reports WHERE employee_id = $1 AND report_date = $2', [
+      employeeId,
+      reportDate,
+    ]);
+    const existing = existingRes.rows[0];
+    const isUpdate = Boolean(existing);
+    let reportId;
 
-    if (report) {
-      report.loginTime = loginTime || report.loginTime;
-      report.logoutTime = logoutTime || report.logoutTime;
-      report.workDescription = workDescription;
-      report.tasksAssigned = tasksAssigned;
-      report.employeeRemarks = String(req.body.employeeRemarks || '').trim();
-      report.attachments = [...(report.attachments || []), ...uploadedFiles];
-      report.submittedAt = new Date();
-      if (report.status === REPORT_STATUS.REVIEWED) {
-        report.status = REPORT_STATUS.SUBMITTED;
-      }
-      await report.save();
+    if (existing) {
+      reportId = existing.id;
+      const mergedAttachments = [...(existing.attachments || []), ...uploadedFiles];
+      const nextStatus = existing.status === REPORT_STATUS.REVIEWED ? REPORT_STATUS.SUBMITTED : existing.status;
+      await query(
+        `UPDATE daily_work_reports SET login_time=$1, logout_time=$2, work_description=$3, tasks_assigned=$4,
+         employee_remarks=$5, attachments=$6, status=$7, submitted_at=NOW(), updated_at=NOW() WHERE id=$8`,
+        [
+          loginTime || existing.login_time,
+          logoutTime || existing.logout_time,
+          workDescription,
+          tasksAssigned,
+          String(req.body.employeeRemarks || '').trim(),
+          JSON.stringify(mergedAttachments),
+          nextStatus,
+          reportId,
+        ]
+      );
     } else {
-      report = await DailyWorkReport.create({
-        employee: employeeId,
-        reportDate,
-        loginTime,
-        logoutTime,
-        workDescription,
-        tasksAssigned,
-        tasksCompleted: completed,
-        tasksPending: pending,
-        workInProgress: inProgress,
-        employeeRemarks: String(req.body.employeeRemarks || '').trim(),
-        attachments: uploadedFiles,
-        status: REPORT_STATUS.SUBMITTED,
-        submittedAt: new Date(),
-      });
+      reportId = newId();
+      await query(
+        `INSERT INTO daily_work_reports (id, employee_id, report_date, login_time, logout_time, work_description,
+         tasks_assigned, tasks_completed, tasks_pending, work_in_progress, employee_remarks, attachments, status)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+        [
+          reportId,
+          employeeId,
+          reportDate,
+          loginTime,
+          logoutTime,
+          workDescription,
+          tasksAssigned,
+          JSON.stringify(completed),
+          JSON.stringify(pending),
+          JSON.stringify(inProgress),
+          String(req.body.employeeRemarks || '').trim(),
+          JSON.stringify(uploadedFiles),
+          REPORT_STATUS.SUBMITTED,
+        ]
+      );
     }
 
     await syncReportTasks({
-      report,
+      reportId,
       employeeId,
       userId: req.user._id,
       reportDate,
@@ -153,39 +152,42 @@ const submitDailyReport = async (req, res, next) => {
       inProgress,
     });
 
-    // Also update attendance record's login/logout if provided
     if (loginTime || logoutTime) {
-      const existingAtt = await Attendance.findOne({ employee: employeeId, date: reportDate });
-      const effLogin = loginTime || existingAtt?.loginTime || '';
-      const effLogout = logoutTime || existingAtt?.logoutTime || '';
+      const attRes = await query('SELECT * FROM attendances WHERE employee_id = $1 AND date = $2', [employeeId, reportDate]);
+      const existingAtt = attRes.rows[0];
+      const effLogin = loginTime || existingAtt?.login_time || '';
+      const effLogout = logoutTime || existingAtt?.logout_time || '';
       const duration = calculateMinutesBetween(effLogin, effLogout);
 
-      await Attendance.findOneAndUpdate(
-        { employee: employeeId, date: reportDate },
-        {
-          employee: employeeId,
-          date: reportDate,
-          loginTime: effLogin,
-          logoutTime: effLogout,
-          workDurationMinutes: duration,
-          status: existingAtt?.status || ATTENDANCE_STATUS.PRESENT,
-          markedBy: req.user._id,
-        },
-        { upsert: true, new: true }
+      await query(
+        `INSERT INTO attendances (id, employee_id, date, login_time, logout_time, work_duration_minutes, status, marked_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+         ON CONFLICT (employee_id, date) DO UPDATE SET
+           login_time=EXCLUDED.login_time, logout_time=EXCLUDED.logout_time,
+           work_duration_minutes=EXCLUDED.work_duration_minutes, updated_at=NOW()`,
+        [newId(), employeeId, reportDate, effLogin, effLogout, duration, existingAtt?.status || ATTENDANCE_STATUS.PRESENT, req.user._id]
       );
     }
 
-    const populated = await DailyWorkReport.findById(report._id).populate(
-      'employee',
-      'employeeId name department designation'
+    const popRes = await query(
+      `SELECT r.*, e.id AS e_id, e.employee_id AS e_emp_id, e.name AS e_name, e.department AS e_dept, e.designation AS e_desig
+       FROM daily_work_reports r JOIN employees e ON r.employee_id = e.id WHERE r.id = $1`,
+      [reportId]
     );
+    const row = popRes.rows[0];
 
     res.status(isUpdate ? 200 : 201).json({
       success: true,
       message: isUpdate
         ? `Daily work report for ${reportDate} updated successfully.`
         : `Daily work report for ${reportDate} submitted successfully.`,
-      data: populated,
+      data: mapReport(row, {
+        _id: row.e_id,
+        employeeId: row.e_emp_id,
+        name: row.e_name,
+        department: row.e_dept,
+        designation: row.e_desig,
+      }),
     });
   } catch (err) {
     next(err);
@@ -196,19 +198,32 @@ const getMyReports = async (req, res, next) => {
   try {
     const employeeId = req.user.employee?._id || req.user.employee;
     const { startDate, endDate } = req.query;
-    const filter = { employee: employeeId };
-    if (startDate || endDate) {
-      filter.reportDate = {};
-      if (startDate) filter.reportDate.$gte = startDate;
-      if (endDate) filter.reportDate.$lte = endDate;
+    const conds = ['r.employee_id = $1'];
+    const params = [employeeId];
+    if (startDate) {
+      params.push(startDate);
+      conds.push(`r.report_date >= $${params.length}`);
     }
-
-    const reports = await DailyWorkReport.find(filter)
-      .populate('employee', 'employeeId name department designation')
-      .populate('managerReviewedBy', 'fullName')
-      .sort({ reportDate: -1 })
-      .lean();
-
+    if (endDate) {
+      params.push(endDate);
+      conds.push(`r.report_date <= $${params.length}`);
+    }
+    const r = await query(
+      `SELECT r.*, e.id AS e_id, e.employee_id AS e_emp_id, e.name AS e_name, e.department AS e_dept, e.designation AS e_desig,
+              u.full_name AS reviewer_name
+       FROM daily_work_reports r
+       JOIN employees e ON r.employee_id = e.id
+       LEFT JOIN users u ON r.manager_reviewed_by = u.id
+       WHERE ${conds.join(' AND ')} ORDER BY r.report_date DESC`,
+      params
+    );
+    const reports = r.rows.map((row) =>
+      mapReport(
+        row,
+        { _id: row.e_id, employeeId: row.e_emp_id, name: row.e_name, department: row.e_dept, designation: row.e_desig },
+        row.reviewer_name ? { _id: row.manager_reviewed_by, fullName: row.reviewer_name } : null
+      )
+    );
     res.json({ success: true, count: reports.length, data: reports });
   } catch (err) {
     next(err);
@@ -219,31 +234,45 @@ const getAllReports = async (req, res, next) => {
   try {
     const { employeeId, startDate, endDate, status, shop } = req.query;
     const scopedShop = getScopedShop(req.user, shop);
-    const filter = {};
+    const conds = [];
+    const params = [];
     if (scopedShop) {
-      const shopEmps = await Employee.find({ shop: scopedShop }).select('_id').lean();
-      const shopEmpIds = shopEmps.map((e) => e._id);
-      if (employeeId && employeeId !== 'all') {
-        filter.employee = shopEmpIds.some((id) => String(id) === String(employeeId)) ? employeeId : null;
-      } else {
-        filter.employee = { $in: shopEmpIds };
-      }
-    } else if (employeeId && employeeId !== 'all') {
-      filter.employee = employeeId;
+      params.push(scopedShop);
+      conds.push(`e.shop = $${params.length}`);
     }
-    if (status && status !== 'all') filter.status = status;
-    if (startDate || endDate) {
-      filter.reportDate = {};
-      if (startDate) filter.reportDate.$gte = startDate;
-      if (endDate) filter.reportDate.$lte = endDate;
+    if (employeeId && employeeId !== 'all') {
+      params.push(employeeId);
+      conds.push(`r.employee_id = $${params.length}`);
     }
-
-    const reports = await DailyWorkReport.find(filter)
-      .populate('employee', 'employeeId name department shop designation')
-      .populate('managerReviewedBy', 'fullName')
-      .sort({ reportDate: -1, submittedAt: -1 })
-      .lean();
-
+    if (status && status !== 'all') {
+      params.push(status);
+      conds.push(`r.status = $${params.length}`);
+    }
+    if (startDate) {
+      params.push(startDate);
+      conds.push(`r.report_date >= $${params.length}`);
+    }
+    if (endDate) {
+      params.push(endDate);
+      conds.push(`r.report_date <= $${params.length}`);
+    }
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    const r = await query(
+      `SELECT r.*, e.id AS e_id, e.employee_id AS e_emp_id, e.name AS e_name, e.department AS e_dept, e.shop AS e_shop, e.designation AS e_desig,
+              u.full_name AS reviewer_name
+       FROM daily_work_reports r
+       JOIN employees e ON r.employee_id = e.id
+       LEFT JOIN users u ON r.manager_reviewed_by = u.id
+       ${where} ORDER BY r.report_date DESC, r.submitted_at DESC`,
+      params
+    );
+    const reports = r.rows.map((row) =>
+      mapReport(
+        row,
+        { _id: row.e_id, employeeId: row.e_emp_id, name: row.e_name, department: row.e_dept, shop: row.e_shop, designation: row.e_desig },
+        row.reviewer_name ? { _id: row.manager_reviewed_by, fullName: row.reviewer_name } : null
+      )
+    );
     res.json({ success: true, count: reports.length, data: reports });
   } catch (err) {
     next(err);
@@ -252,23 +281,44 @@ const getAllReports = async (req, res, next) => {
 
 const getReportById = async (req, res, next) => {
   try {
-    const report = await DailyWorkReport.findById(req.params.id)
-      .populate('employee', 'employeeId name email phone department shop designation')
-      .populate('managerReviewedBy', 'fullName role')
-      .lean();
-
-    if (!report) {
+    const r = await query(
+      `SELECT r.*, e.id AS e_id, e.employee_id AS e_emp_id, e.name AS e_name, e.email AS e_email, e.phone AS e_phone,
+              e.department AS e_dept, e.shop AS e_shop, e.designation AS e_desig,
+              u.full_name AS reviewer_name, u.role AS reviewer_role
+       FROM daily_work_reports r
+       JOIN employees e ON r.employee_id = e.id
+       LEFT JOIN users u ON r.manager_reviewed_by = u.id
+       WHERE r.id = $1`,
+      [req.params.id]
+    );
+    const row = r.rows[0];
+    if (!row) {
       return res.status(404).json({ success: false, message: 'Report not found.' });
     }
-
-    if (!assertEmployeeInScope(req.user, report.employee)) {
+    const empObj = {
+      _id: row.e_id,
+      employeeId: row.e_emp_id,
+      name: row.e_name,
+      email: row.e_email,
+      phone: row.e_phone,
+      department: row.e_dept,
+      shop: row.e_shop,
+      designation: row.e_desig,
+    };
+    if (!assertEmployeeInScope(req.user, empObj)) {
       return res.status(403).json({
         success: false,
         message: 'Access denied. You do not have permission to view this report.',
       });
     }
-
-    res.json({ success: true, data: report });
+    res.json({
+      success: true,
+      data: mapReport(
+        row,
+        empObj,
+        row.reviewer_name ? { _id: row.manager_reviewed_by, fullName: row.reviewer_name, role: row.reviewer_role } : null
+      ),
+    });
   } catch (err) {
     next(err);
   }
@@ -277,31 +327,33 @@ const getReportById = async (req, res, next) => {
 const addManagerRemarks = async (req, res, next) => {
   try {
     const { managerRemarks } = req.body;
-    const report = await DailyWorkReport.findById(req.params.id).populate('employee', 'shop');
-    if (!report) {
+    const r = await query(
+      `SELECT r.*, e.id AS e_id, e.shop AS e_shop, e.employee_id AS e_emp_id, e.name AS e_name, e.department AS e_dept, e.designation AS e_desig
+       FROM daily_work_reports r JOIN employees e ON r.employee_id = e.id WHERE r.id = $1`,
+      [req.params.id]
+    );
+    const row = r.rows[0];
+    if (!row) {
       return res.status(404).json({ success: false, message: 'Report not found.' });
     }
-    if (!assertEmployeeInScope(req.user, report.employee)) {
+    const empObj = { _id: row.e_id, employeeId: row.e_emp_id, name: row.e_name, department: row.e_dept, shop: row.e_shop, designation: row.e_desig };
+    if (!assertEmployeeInScope(req.user, empObj)) {
       return res.status(403).json({
         success: false,
         message: 'Access denied. You can only review reports for your own shop.',
       });
     }
 
-    report.managerRemarks = String(managerRemarks || '').trim();
-    report.managerReviewedBy = req.user._id;
-    report.managerReviewedAt = new Date();
-    report.status = REPORT_STATUS.REVIEWED;
-    await report.save();
-
-    const populated = await DailyWorkReport.findById(report._id)
-      .populate('employee', 'employeeId name department shop designation')
-      .populate('managerReviewedBy', 'fullName');
+    const upd = await query(
+      `UPDATE daily_work_reports SET manager_remarks=$1, manager_reviewed_by=$2, manager_reviewed_at=NOW(), status=$3, updated_at=NOW()
+       WHERE id=$4 RETURNING *`,
+      [String(managerRemarks || '').trim(), req.user._id, REPORT_STATUS.REVIEWED, req.params.id]
+    );
 
     res.json({
       success: true,
       message: 'Manager remarks saved.',
-      data: populated,
+      data: mapReport(upd.rows[0], empObj, { _id: req.user._id, fullName: req.user.fullName }),
     });
   } catch (err) {
     next(err);
@@ -312,20 +364,25 @@ const getNotSubmittedEmployees = async (req, res, next) => {
   try {
     const targetDate = isValidDateString(req.query.date) ? req.query.date : formatDateISO();
     const scopedShop = getScopedShop(req.user, req.query.shop);
-    const empFilter = { status: EMPLOYEE_STATUS.ACTIVE };
-    if (scopedShop) empFilter.shop = scopedShop;
+    const conds = ['status = $1'];
+    const params = [EMPLOYEE_STATUS.ACTIVE];
+    if (scopedShop) {
+      params.push(scopedShop);
+      conds.push(`shop = $${params.length}`);
+    }
 
-    const employees = await Employee.find(empFilter).sort({ employeeId: 1 }).lean();
+    const empRes = await query(`SELECT * FROM employees WHERE ${conds.join(' AND ')} ORDER BY employee_id ASC`, params);
+    const employees = empRes.rows.map(mapEmployee);
     const empIds = employees.map((e) => e._id);
-    const submittedReports = await DailyWorkReport.find({
-      employee: { $in: empIds },
-      reportDate: targetDate,
-    })
-      .select('employee')
-      .lean();
+    const repRes = empIds.length
+      ? await query('SELECT employee_id FROM daily_work_reports WHERE employee_id = ANY($1) AND report_date = $2', [
+          empIds,
+          targetDate,
+        ])
+      : { rows: [] };
 
-    const submittedIds = new Set(submittedReports.map((r) => String(r.employee)));
-    const notSubmitted = employees.filter((e) => !submittedIds.has(String(e._id)));
+    const submittedIds = new Set(repRes.rows.map((r) => r.employee_id));
+    const notSubmitted = employees.filter((e) => !submittedIds.has(e._id));
 
     res.json({
       success: true,
@@ -341,15 +398,23 @@ const getNotSubmittedEmployees = async (req, res, next) => {
   }
 };
 
+const checkEmployeeInScopeForQuery = async (req, employeeId) => {
+  if (req.user.role === ROLES.ADMIN && employeeId && employeeId !== 'all') {
+    const r = await query('SELECT id, shop FROM employees WHERE id = $1', [employeeId]);
+    const row = r.rows[0];
+    if (!row || !assertEmployeeInScope(req.user, { _id: row.id, shop: row.shop })) {
+      return false;
+    }
+  }
+  return true;
+};
+
 const getReportPreview = async (req, res, next) => {
   try {
     const { reportType, employeeId, startDate, endDate, shop } = req.query;
     const scopedShop = getScopedShop(req.user, shop);
-    if (req.user.role === ROLES.ADMIN && employeeId && employeeId !== 'all') {
-      const empDoc = await Employee.findById(employeeId).lean();
-      if (!empDoc || !assertEmployeeInScope(req.user, empDoc)) {
-        return res.status(403).json({ success: false, message: 'Access denied for this employee.' });
-      }
+    if (!(await checkEmployeeInScopeForQuery(req, employeeId))) {
+      return res.status(403).json({ success: false, message: 'Access denied for this employee.' });
     }
     const data = await buildReportData({ reportType, employeeId, startDate, endDate, shop: scopedShop });
     res.json({ success: true, data });
@@ -362,11 +427,8 @@ const downloadPDF = async (req, res, next) => {
   try {
     const { reportType, employeeId, startDate, endDate, shop } = req.query;
     const scopedShop = getScopedShop(req.user, shop);
-    if (req.user.role === ROLES.ADMIN && employeeId && employeeId !== 'all') {
-      const empDoc = await Employee.findById(employeeId).lean();
-      if (!empDoc || !assertEmployeeInScope(req.user, empDoc)) {
-        return res.status(403).json({ success: false, message: 'Access denied for this employee.' });
-      }
+    if (!(await checkEmployeeInScopeForQuery(req, employeeId))) {
+      return res.status(403).json({ success: false, message: 'Access denied for this employee.' });
     }
     const data = await buildReportData({ reportType, employeeId, startDate, endDate, shop: scopedShop });
     const pdfBuffer = await generateReportPDF(data);
@@ -387,11 +449,8 @@ const exportExcel = async (req, res, next) => {
   try {
     const { reportType, employeeId, startDate, endDate, shop } = req.query;
     const scopedShop = getScopedShop(req.user, shop);
-    if (req.user.role === ROLES.ADMIN && employeeId && employeeId !== 'all') {
-      const empDoc = await Employee.findById(employeeId).lean();
-      if (!empDoc || !assertEmployeeInScope(req.user, empDoc)) {
-        return res.status(403).json({ success: false, message: 'Access denied for this employee.' });
-      }
+    if (!(await checkEmployeeInScopeForQuery(req, employeeId))) {
+      return res.status(403).json({ success: false, message: 'Access denied for this employee.' });
     }
     const data = await buildReportData({ reportType, employeeId, startDate, endDate, shop: scopedShop });
     const excelBuffer = await generateReportExcel(data);
@@ -411,17 +470,21 @@ const exportExcel = async (req, res, next) => {
 const downloadAttachment = async (req, res, next) => {
   try {
     const { id, filename } = req.params;
-    const report = await DailyWorkReport.findById(id).populate('employee', 'shop').lean();
-    if (!report) {
+    const r = await query(
+      `SELECT r.attachments, e.id AS e_id, e.shop AS e_shop FROM daily_work_reports r
+       JOIN employees e ON r.employee_id = e.id WHERE r.id = $1`,
+      [id]
+    );
+    const row = r.rows[0];
+    if (!row) {
       return res.status(404).json({ success: false, message: 'Report not found.' });
     }
-
-    if (!assertEmployeeInScope(req.user, report.employee)) {
+    if (!assertEmployeeInScope(req.user, { _id: row.e_id, shop: row.e_shop })) {
       return res.status(403).json({ success: false, message: 'Access denied.' });
     }
 
     const safeFilename = path.basename(filename);
-    const attachment = (report.attachments || []).find((a) => a.filename === safeFilename);
+    const attachment = (row.attachments || []).find((a) => a.filename === safeFilename);
     if (!attachment) {
       return res.status(404).json({ success: false, message: 'Attachment not found on this report.' });
     }

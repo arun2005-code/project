@@ -1,304 +1,113 @@
-require('dotenv').config();
-const mongoose = require('mongoose');
+require('dotenv').config({ path: require('path').resolve(__dirname, '../.env.local') });
+require('dotenv').config({ path: require('path').resolve(__dirname, '../.env') });
+const bcrypt = require('bcryptjs');
 const connectDB = require('../config/db');
-const User = require('../models/User');
-const Employee = require('../models/Employee');
-const Attendance = require('../models/Attendance');
-const Task = require('../models/Task');
-const DailyWorkReport = require('../models/DailyWorkReport');
+const { newId, query } = require('../utils/pgStore');
 const { ROLES, EMPLOYEE_STATUS, ATTENDANCE_STATUS, TASK_STATUS, REPORT_STATUS } = require('../config/constants');
 const { formatDateISO, addDays, calculateMinutesBetween, parseLocalDate } = require('../utils/dateUtils');
 
 const EMPLOYEES_SEED = [
-  {
-    employeeId: 'GT-001',
-    name: 'Kumar',
-    username: 'kumar',
-    email: 'kumar@gopitech.com',
-    phone: '+91 98401 11201',
-    department: 'Engineering',
-    shop: 'Chennai Shop (T. Nagar)',
-    designation: 'Senior Full Stack Developer',
-    joiningDate: '2024-02-12',
-    avatarColor: '#1D4ED8',
-  },
-  {
-    employeeId: 'GT-002',
-    name: 'Priya Dharshini',
-    username: 'priya.dharshini',
-    email: 'priya.dharshini@gopitech.com',
-    phone: '+91 98401 11202',
-    department: 'Engineering',
-    shop: 'Chennai Shop (T. Nagar)',
-    designation: 'Frontend Engineer',
-    joiningDate: '2024-04-08',
-    avatarColor: '#0284C7',
-  },
-  {
-    employeeId: 'GT-003',
-    name: 'Suresh Babu',
-    username: 'suresh.babu',
-    email: 'suresh.babu@gopitech.com',
-    phone: '+91 98401 11203',
-    department: 'Engineering',
-    shop: 'Coimbatore Shop (RS Puram)',
-    designation: 'Backend Developer',
-    joiningDate: '2024-05-20',
-    avatarColor: '#0F766E',
-  },
-  {
-    employeeId: 'GT-004',
-    name: 'Kavya Nair',
-    username: 'kavya.nair',
-    email: 'kavya.nair@gopitech.com',
-    phone: '+91 98401 11204',
-    department: 'Product & Design',
-    shop: 'Coimbatore Shop (RS Puram)',
-    designation: 'UI/UX Designer',
-    joiningDate: '2024-07-01',
-    avatarColor: '#4F46E5',
-  },
-  {
-    employeeId: 'GT-005',
-    name: 'Vigneshwaran M',
-    username: 'vignesh.m',
-    email: 'vignesh.m@gopitech.com',
-    phone: '+91 98401 11205',
-    department: 'Quality Assurance',
-    shop: 'Madurai Shop (KK Nagar)',
-    designation: 'QA Automation Engineer',
-    joiningDate: '2024-08-19',
-    avatarColor: '#0369A1',
-  },
-  {
-    employeeId: 'GT-006',
-    name: 'Divya Krishnan',
-    username: 'divya.krishnan',
-    email: 'divya.krishnan@gopitech.com',
-    phone: '+91 98401 11206',
-    department: 'Human Resources',
-    shop: 'Madurai Shop (KK Nagar)',
-    designation: 'HR Executive',
-    joiningDate: '2023-11-15',
-    avatarColor: '#1E40AF',
-  },
-  {
-    employeeId: 'GT-007',
-    name: 'Rajesh Kumar',
-    username: 'rajesh.kumar',
-    email: 'rajesh.kumar@gopitech.com',
-    phone: '+91 98401 11207',
-    department: 'Sales & Marketing',
-    shop: 'Bengaluru Shop (Indiranagar)',
-    designation: 'Business Development Lead',
-    joiningDate: '2024-01-10',
-    avatarColor: '#0E7490',
-  },
-  {
-    employeeId: 'GT-008',
-    name: 'Sneha Reddy',
-    username: 'sneha.reddy',
-    email: 'sneha.reddy@gopitech.com',
-    phone: '+91 98401 11208',
-    department: 'Finance & Accounts',
-    shop: 'Bengaluru Shop (Indiranagar)',
-    designation: 'Accounts Officer',
-    joiningDate: '2024-03-04',
-    avatarColor: '#2563EB',
-  },
-  {
-    employeeId: 'GT-009',
-    name: 'Deepak Sharma',
-    username: 'deepak.sharma',
-    email: 'deepak.sharma@gopitech.com',
-    phone: '+91 98401 11209',
-    department: 'Operations',
-    shop: 'Salem Shop (Five Roads)',
-    designation: 'Operations Coordinator',
-    joiningDate: '2024-09-02',
-    avatarColor: '#1D4ED8',
-  },
-  {
-    employeeId: 'GT-010',
-    name: 'Meena Lakshmi',
-    username: 'meena.lakshmi',
-    email: 'meena.lakshmi@gopitech.com',
-    phone: '+91 98401 11210',
-    department: 'Customer Support',
-    shop: 'Salem Shop (Five Roads)',
-    designation: 'Technical Support Specialist',
-    joiningDate: '2024-10-14',
-    avatarColor: '#0284C7',
-  },
+  { employeeId: 'GT-001', name: 'Kumar', username: 'kumar', email: 'kumar@gopitech.com', phone: '+91 98401 11201', department: 'Engineering', shop: 'Chennai Shop (T. Nagar)', designation: 'Senior Full Stack Developer', joiningDate: '2024-02-12', avatarColor: '#1D4ED8', baseSalary: 65000, fineAmount: 0, fineReason: '' },
+  { employeeId: 'GT-002', name: 'Priya Dharshini', username: 'priya.dharshini', email: 'priya.dharshini@gopitech.com', phone: '+91 98401 11202', department: 'Engineering', shop: 'Chennai Shop (T. Nagar)', designation: 'Frontend Engineer', joiningDate: '2024-04-08', avatarColor: '#0284C7', baseSalary: 48000, fineAmount: 0, fineReason: '' },
+  { employeeId: 'GT-003', name: 'Suresh Babu', username: 'suresh.babu', email: 'suresh.babu@gopitech.com', phone: '+91 98401 11203', department: 'Engineering', shop: 'Coimbatore Shop (RS Puram)', designation: 'Backend Developer', joiningDate: '2024-05-20', avatarColor: '#0F766E', baseSalary: 46000, fineAmount: 500, fineReason: 'Late check-in fine' },
+  { employeeId: 'GT-004', name: 'Kavya Nair', username: 'kavya.nair', email: 'kavya.nair@gopitech.com', phone: '+91 98401 11204', department: 'Product & Design', shop: 'Coimbatore Shop (RS Puram)', designation: 'UI/UX Designer', joiningDate: '2024-07-01', avatarColor: '#4F46E5', baseSalary: 42000, fineAmount: 0, fineReason: '' },
+  { employeeId: 'GT-005', name: 'Vigneshwaran M', username: 'vignesh.m', email: 'vignesh.m@gopitech.com', phone: '+91 98401 11205', department: 'Quality Assurance', shop: 'Madurai Shop (KK Nagar)', designation: 'QA Automation Engineer', joiningDate: '2024-08-19', avatarColor: '#0369A1', baseSalary: 40000, fineAmount: 0, fineReason: '' },
+  { employeeId: 'GT-006', name: 'Divya Krishnan', username: 'divya.krishnan', email: 'divya.krishnan@gopitech.com', phone: '+91 98401 11206', department: 'Human Resources', shop: 'Madurai Shop (KK Nagar)', designation: 'HR Executive', joiningDate: '2023-11-15', avatarColor: '#1E40AF', baseSalary: 36000, fineAmount: 500, fineReason: 'Late check-in fine' },
+  { employeeId: 'GT-007', name: 'Rajesh Kumar', username: 'rajesh.kumar', email: 'rajesh.kumar@gopitech.com', phone: '+91 98401 11207', department: 'Sales & Marketing', shop: 'Bengaluru Shop (Indiranagar)', designation: 'Business Development Lead', joiningDate: '2024-01-10', avatarColor: '#0E7490', baseSalary: 52000, fineAmount: 0, fineReason: '' },
+  { employeeId: 'GT-008', name: 'Sneha Reddy', username: 'sneha.reddy', email: 'sneha.reddy@gopitech.com', phone: '+91 98401 11208', department: 'Finance & Accounts', shop: 'Bengaluru Shop (Indiranagar)', designation: 'Accounts Officer', joiningDate: '2024-03-04', avatarColor: '#2563EB', baseSalary: 38000, fineAmount: 0, fineReason: '' },
+  { employeeId: 'GT-009', name: 'Deepak Sharma', username: 'deepak.sharma', email: 'deepak.sharma@gopitech.com', phone: '+91 98401 11209', department: 'Operations', shop: 'Salem Shop (Five Roads)', designation: 'Operations Coordinator', joiningDate: '2024-09-02', avatarColor: '#1D4ED8', baseSalary: 34000, fineAmount: 0, fineReason: '' },
+  { employeeId: 'GT-010', name: 'Meena Lakshmi', username: 'meena.lakshmi', email: 'meena.lakshmi@gopitech.com', phone: '+91 98401 11210', department: 'Customer Support', shop: 'Salem Shop (Five Roads)', designation: 'Technical Support Specialist', joiningDate: '2024-10-14', avatarColor: '#0284C7', baseSalary: 30000, fineAmount: 1000, fineReason: 'Unscheduled absence fine' },
 ];
 
 const TASK_TEMPLATES = {
-  Engineering: [
-    'Build REST API endpoint & unit checks',
-    'Optimize MongoDB aggregation query',
-    'Implement responsive UI module',
-    'Review pull requests & fix edge cases',
-    'Deploy staging build & verify logs',
-  ],
-  'Product & Design': [
-    'Design dashboard wireframes in Figma',
-    'Refine mobile responsive breakpoints',
-    'Update corporate component library',
-    'Conduct usability review session',
-  ],
-  'Quality Assurance': [
-    'Execute regression suite for latest release',
-    'Automate login & report submission flows',
-    'Verify bug fixes and update tracker',
-    'Prepare test sign-off summary',
-  ],
-  'Human Resources': [
-    'Screen candidate profiles for open roles',
-    'Coordinate onboarding documentation',
-    'Audit monthly leave & attendance records',
-    'Schedule performance review check-ins',
-  ],
-  'Sales & Marketing': [
-    'Follow up with qualified enterprise leads',
-    'Prepare client proposal deck',
-    'Review weekly campaign analytics',
-    'Host product discovery call',
-  ],
-  'Finance & Accounts': [
-    'Reconcile vendor invoices & receipts',
-    'Prepare monthly expense summary sheet',
-    'Process employee reimbursement batch',
-    'Verify GST filing checklist',
-  ],
-  Operations: [
-    'Track project milestone deliveries',
-    'Coordinate vendor hardware renewals',
-    'Update weekly resource allocation plan',
-    'Resolve office logistics requests',
-  ],
-  'Customer Support': [
-    'Resolve tier-2 customer support tickets',
-    'Document troubleshooting FAQ articles',
-    'Conduct follow-up calls for closed issues',
-    'Escalate recurring bugs to engineering',
-  ],
+  Engineering: ['Build REST API endpoint & unit checks', 'Optimize database query', 'Implement responsive UI module', 'Review pull requests & fix edge cases'],
+  'Product & Design': ['Design dashboard wireframes in Figma', 'Refine mobile responsive breakpoints', 'Update corporate component library', 'Conduct usability review session'],
+  'Quality Assurance': ['Execute regression suite for latest release', 'Automate login & report submission flows', 'Verify bug fixes and update tracker', 'Prepare test sign-off summary'],
+  'Human Resources': ['Screen candidate profiles for open roles', 'Coordinate onboarding documentation', 'Audit monthly leave & attendance records', 'Schedule performance review check-ins'],
+  'Sales & Marketing': ['Follow up with qualified enterprise leads', 'Prepare client proposal deck', 'Review weekly campaign analytics', 'Host product discovery call'],
+  'Finance & Accounts': ['Reconcile vendor invoices & receipts', 'Prepare monthly expense summary sheet', 'Process employee reimbursement batch', 'Verify GST filing checklist'],
+  Operations: ['Track project milestone deliveries', 'Coordinate vendor hardware renewals', 'Update weekly resource allocation plan', 'Resolve office logistics requests'],
+  'Customer Support': ['Resolve tier-2 customer support tickets', 'Document troubleshooting FAQ articles', 'Conduct follow-up calls for closed issues', 'Escalate recurring bugs to engineering'],
 };
 
 const pick = (arr, i) => arr[i % arr.length];
 
 const runSeed = async () => {
   await connectDB();
-  console.log('Resetting existing GopiTech HRMS collections...');
-  await Promise.all([
-    User.deleteMany({}),
-    Employee.deleteMany({}),
-    Attendance.deleteMany({}),
-    Task.deleteMany({}),
-    DailyWorkReport.deleteMany({}),
-  ]);
+  console.log('Connected to Neon PostgreSQL. Resetting tables...');
+  await query('TRUNCATE TABLE employee_requests, tasks, daily_work_reports, attendances, users, employees RESTART IDENTITY CASCADE');
 
-  const mdUsername = process.env.SEED_MD_USERNAME || 'brandarun';
-  const mdEmail = process.env.SEED_MD_EMAIL || 'brandarun@gmail.com';
-  const mdPassword = process.env.SEED_MD_PASSWORD || 'GopiTech@MD2026';
-  const empPassword = process.env.SEED_EMP_DEFAULT_PASSWORD || 'Employee@2026';
+  const mdHash = await bcrypt.hash(process.env.SEED_MD_PASSWORD || 'GopiTech@MD2026', 12);
+  const arunHash = await bcrypt.hash('brand123', 12);
+  const adminHash = await bcrypt.hash('Admin@2026', 12);
+  const kumarHash = await bcrypt.hash('brand321', 12);
+  const empHash = await bcrypt.hash(process.env.SEED_EMP_DEFAULT_PASSWORD || 'Employee@2026', 12);
 
-  const mdUser = await User.create({
-    username: mdUsername,
-    email: mdEmail,
-    password: mdPassword,
-    fullName: 'Brandarun',
-    role: ROLES.MD,
-    shop: 'All Shops',
-    isActive: true,
-  });
+  const mdId = newId();
+  await query(
+    `INSERT INTO users (id, username, email, password, full_name, role, shop, is_active)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,true)`,
+    [mdId, 'brandarun', 'brandarun@gmail.com', mdHash, 'Brandarun', ROLES.MD, 'All Shops']
+  );
 
-  // Create Shop Admin accounts (each scoped strictly to their own shop)
-  const adminPassword = process.env.SEED_ADMIN_PASSWORD || 'Admin@2026';
-  await User.create([
-    {
-      username: 'arun',
-      email: 'arun.admin@gopitech.com',
-      password: process.env.SEED_ADMIN_PASSWORD || 'brand123',
-      fullName: 'Arun',
-      role: ROLES.ADMIN,
-      shop: 'Coimbatore Shop (RS Puram)',
-      isActive: true,
-    },
-    {
-      username: 'admin.chennai',
-      email: 'admin.chennai@gopitech.com',
-      password: adminPassword,
-      fullName: 'Chennai Shop Admin',
-      role: ROLES.ADMIN,
-      shop: 'Chennai Shop (T. Nagar)',
-      isActive: true,
-    },
-  ]);
+  await query(
+    `INSERT INTO users (id, username, email, password, full_name, role, shop, is_active)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,true), ($8,$9,$10,$11,$12,$13,$14,true)`,
+    [
+      newId(), 'arun', 'arun.admin@gopitech.com', arunHash, 'Arun', ROLES.ADMIN, 'Coimbatore Shop (RS Puram)',
+      newId(), 'admin.chennai', 'admin.chennai@gopitech.com', adminHash, 'Chennai Shop Admin', ROLES.ADMIN, 'Chennai Shop (T. Nagar)',
+    ]
+  );
 
   const createdEmployees = [];
-  const SEED_SALARIES = [65000, 48000, 46000, 42000, 40000, 36000, 52000, 38000, 34000, 30000];
-  for (let i = 0; i < EMPLOYEES_SEED.length; i += 1) {
-    const data = EMPLOYEES_SEED[i];
-    const hasFine = i === 2 || i === 5 || i === 9;
-    const emp = await Employee.create({
-      employeeId: data.employeeId,
-      name: data.name,
-      email: data.email,
-      phone: data.phone,
-      department: data.department,
-      shop: data.shop,
-      designation: data.designation,
-      joiningDate: new Date(data.joiningDate),
-      baseSalary: SEED_SALARIES[i] || 35000,
-      fineAmount: hasFine ? (i === 9 ? 1000 : 500) : 0,
-      fineReason: hasFine ? (i === 9 ? 'Unscheduled absence fine' : 'Late check-in fine') : '',
-      status: EMPLOYEE_STATUS.ACTIVE,
-      avatarColor: data.avatarColor,
-    });
+  for (const data of EMPLOYEES_SEED) {
+    const empId = newId();
+    const userId = newId();
+    await query(
+      `INSERT INTO employees (id, employee_id, name, email, phone, department, shop, designation, joining_date, base_salary, fine_amount, fine_reason, status, avatar_color)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+      [
+        empId, data.employeeId, data.name, data.email, data.phone, data.department, data.shop,
+        data.designation, new Date(data.joiningDate), data.baseSalary, data.fineAmount, data.fineReason,
+        EMPLOYEE_STATUS.ACTIVE, data.avatarColor,
+      ]
+    );
+    await query(
+      `INSERT INTO users (id, username, email, password, full_name, role, shop, employee_id, is_active)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,true)`,
+      [userId, data.username, data.email, data.username === 'kumar' ? kumarHash : empHash, data.name, ROLES.EMPLOYEE, data.shop, empId]
+    );
+    createdEmployees.push({ ...data, id: empId, userId });
+  }
 
-    const user = await User.create({
-      username: data.username,
-      email: data.email,
-      password: data.username === 'kumar' ? 'brand321' : empPassword,
-      fullName: data.name,
-      role: ROLES.EMPLOYEE,
-      shop: data.shop,
-      employee: emp._id,
-      isActive: true,
-    });
-
-    emp.user = user._id;
-    await emp.save();
-    createdEmployees.push({ emp, user });
+  // Seed sample EmployeeRequest for Coimbatore Shop (Arun)
+  const coimbatoreEmp = createdEmployees.find((e) => e.shop === 'Coimbatore Shop (RS Puram)');
+  if (coimbatoreEmp) {
+    await query(
+      `INSERT INTO employee_requests (id, employee_id, shop, type, subject, message, start_date, end_date, priority, status)
+       VALUES ($1,$2,$3,'Leave Request','Medical Leave Request (1 Day)','Feeling unwell today, requesting 1 day leave for medical checkup.','2026-12-25','2026-12-25','High','Pending')`,
+      [newId(), coimbatoreEmp.id, coimbatoreEmp.shop]
+    );
   }
 
   const today = formatDateISO();
-  // Seed last 14 calendar days (skip Sundays)
-  for (let offset = 13; offset >= 0; offset -= 1) {
+  for (let offset = 7; offset >= 0; offset -= 1) {
     const dateStr = addDays(today, -offset);
     if (parseLocalDate(dateStr).getDay() === 0) continue;
 
     for (let idx = 0; idx < createdEmployees.length; idx += 1) {
-      const { emp, user } = createdEmployees[idx];
+      const emp = createdEmployees[idx];
       const isToday = offset === 0;
-
-      // Leave GT-009 & GT-010 without a daily report today so MD sees "Not Submitted" live!
       const isMissingReportToday = isToday && idx >= 8;
-      // Mark GT-010 absent today, GT-009 present without report
       const isAbsentToday = isToday && idx === 9;
       const isAbsentPast = !isToday && (idx + offset) % 17 === 0;
 
       if (isAbsentToday || isAbsentPast) {
-        await Attendance.create({
-          employee: emp._id,
-          date: dateStr,
-          status: ATTENDANCE_STATUS.ABSENT,
-          loginTime: '',
-          logoutTime: '',
-          workDurationMinutes: 0,
-          notes: 'Leave / Unscheduled absence',
-          markedBy: mdUser._id,
-        });
+        await query(
+          `INSERT INTO attendances (id, employee_id, date, status, notes, marked_by)
+           VALUES ($1,$2,$3,$4,'Leave / Unscheduled absence',$5)`,
+          [newId(), emp.id, dateStr, ATTENDANCE_STATUS.ABSENT, mdId]
+        );
         continue;
       }
 
@@ -306,105 +115,64 @@ const runSeed = async () => {
       const loginTime = isLateToday ? '10:25' : idx % 2 === 0 ? '09:05' : '09:20';
       const logoutTime = isToday ? '' : idx % 3 === 0 ? '18:30' : '18:05';
       const duration = logoutTime ? calculateMinutesBetween(loginTime, logoutTime) : 0;
+      const attStatus = isLateToday ? ATTENDANCE_STATUS.LATE : idx === 7 && offset === 2 ? ATTENDANCE_STATUS.HALF_DAY : ATTENDANCE_STATUS.PRESENT;
 
-      await Attendance.create({
-        employee: emp._id,
-        date: dateStr,
-        status: isLateToday
-          ? ATTENDANCE_STATUS.LATE
-          : idx === 7 && offset === 2
-          ? ATTENDANCE_STATUS.HALF_DAY
-          : ATTENDANCE_STATUS.PRESENT,
-        loginTime,
-        logoutTime,
-        workDurationMinutes: duration,
-        notes: '',
-        markedBy: user._id,
-      });
+      await query(
+        `INSERT INTO attendances (id, employee_id, date, login_time, logout_time, work_duration_minutes, status, marked_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [newId(), emp.id, dateStr, loginTime, logoutTime, duration, attStatus, emp.userId]
+      );
 
       if (isMissingReportToday) continue;
 
       const templates = TASK_TEMPLATES[emp.department] || TASK_TEMPLATES.Engineering;
-      const completedCount = (idx + offset) % 3 === 0 ? 3 : 2;
-      const inProgressCount = 1;
-      const pendingCount = (idx + offset) % 2 === 0 ? 1 : 0;
-
-      const completedItems = Array.from({ length: completedCount }, (_, i) => ({
+      const completedItems = Array.from({ length: (idx + offset) % 3 === 0 ? 3 : 2 }, (_, i) => ({
         title: pick(templates, i + offset),
-        description: `Completed milestone deliverable for ${emp.department} sprint on ${dateStr}.`,
+        description: `Completed deliverable for ${emp.department} on ${dateStr}.`,
         priority: i === 0 ? 'High' : 'Medium',
       }));
+      const inProgressItems = [{ title: pick(templates, completedItems.length + offset), description: 'Active work progressing on schedule.', priority: 'Medium' }];
+      const pendingItems = (idx + offset) % 2 === 0 ? [{ title: pick(templates, completedItems.length + 1 + offset), description: 'Queued for next working day.', priority: idx < 4 ? 'High' : 'Low' }] : [];
 
-      const inProgressItems = Array.from({ length: inProgressCount }, (_, i) => ({
-        title: pick(templates, completedCount + i + offset),
-        description: `Active work progressing according to timeline; review pending.`,
-        priority: 'Medium',
-      }));
+      const reportId = newId();
+      await query(
+        `INSERT INTO daily_work_reports (id, employee_id, report_date, login_time, logout_time, work_description, tasks_assigned,
+         tasks_completed, work_in_progress, tasks_pending, employee_remarks, manager_remarks, manager_reviewed_by, manager_reviewed_at, status)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+        [
+          reportId, emp.id, dateStr, loginTime, logoutTime || '18:00',
+          `Focused on ${emp.department.toLowerCase()} deliverables including ${completedItems[0].title.toLowerCase()}.`,
+          completedItems.length + inProgressItems.length + pendingItems.length,
+          JSON.stringify(completedItems), JSON.stringify(inProgressItems), JSON.stringify(pendingItems),
+          pendingItems.length ? 'Pending items scheduled for tomorrow.' : 'All planned tasks completed on schedule.',
+          offset >= 2 ? 'Good progress. Keep up the task completion consistency.' : '',
+          offset >= 2 ? mdId : null,
+          offset >= 2 ? new Date() : null,
+          offset >= 2 ? REPORT_STATUS.REVIEWED : REPORT_STATUS.SUBMITTED,
+        ]
+      );
 
-      const pendingItems = Array.from({ length: pendingCount }, (_, i) => ({
-        title: pick(templates, completedCount + inProgressCount + i + offset),
-        description: `Queued for completion next working day.`,
-        priority: idx < 4 ? 'High' : 'Low',
-      }));
-
-      const report = await DailyWorkReport.create({
-        employee: emp._id,
-        reportDate: dateStr,
-        loginTime,
-        logoutTime: logoutTime || '18:00',
-        workDescription: `Focused on ${emp.department.toLowerCase()} deliverables including ${completedItems[0].title.toLowerCase()} and ongoing team coordination.`,
-        tasksAssigned: completedItems.length + inProgressItems.length + pendingItems.length,
-        tasksCompleted: completedItems,
-        workInProgress: inProgressItems,
-        tasksPending: pendingItems,
-        employeeRemarks:
-          pendingItems.length > 0
-            ? 'Pending items require cross-team confirmation; scheduled for tomorrow.'
-            : 'All planned tasks completed on schedule.',
-        managerRemarks: offset >= 2 ? 'Good progress. Keep up the task completion consistency.' : '',
-        managerReviewedBy: offset >= 2 ? mdUser._id : null,
-        managerReviewedAt: offset >= 2 ? new Date() : null,
-        status: offset >= 2 ? REPORT_STATUS.REVIEWED : REPORT_STATUS.SUBMITTED,
-      });
-
-      const taskDocs = [
+      const allTasks = [
         ...completedItems.map((t) => ({ ...t, status: TASK_STATUS.COMPLETED, completedAt: new Date() })),
         ...inProgressItems.map((t) => ({ ...t, status: TASK_STATUS.IN_PROGRESS, completedAt: null })),
         ...pendingItems.map((t) => ({ ...t, status: TASK_STATUS.PENDING, completedAt: null })),
       ];
-
-      for (const td of taskDocs) {
-        await Task.create({
-          employee: emp._id,
-          report: report._id,
-          title: td.title,
-          description: td.description,
-          priority: td.priority,
-          status: td.status,
-          assignedDate: dateStr,
-          completedAt: td.completedAt,
-          createdBy: user._id,
-        });
+      for (const td of allTasks) {
+        await query(
+          `INSERT INTO tasks (id, employee_id, report_id, title, description, priority, status, assigned_date, completed_at, created_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+          [newId(), emp.id, reportId, td.title, td.description, td.priority, td.status, dateStr, td.completedAt, emp.userId]
+        );
       }
     }
   }
 
-  console.log('Seed completed successfully!');
-  console.log('-------------------------------------------');
-  console.log(`MD Login       : ${mdUsername}  |  ${mdEmail}`);
-  console.log(`MD Password    : ${mdPassword}`);
-  console.log(`Shop Admins    : admin.chennai (Chennai Shop) | admin.coimbatore (Coimbatore Shop)`);
-  console.log(`Admin Password : ${adminPassword}`);
-  console.log(`Employees      : 10 accounts created (GT-001 to GT-010)`);
-  console.log(`Sample Emp     : arjun.karthik  |  arjun.karthik@gopitech.com`);
-  console.log(`Emp Password   : ${empPassword}`);
-  console.log('-------------------------------------------');
-  await mongoose.connection.close();
+  console.log('Neon PostgreSQL seed completed successfully!');
+  await connectDB.getPool().end();
   process.exit(0);
 };
 
 runSeed().catch(async (err) => {
   console.error('Seed failed:', err);
-  await mongoose.connection.close();
   process.exit(1);
 });

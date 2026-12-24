@@ -64,12 +64,12 @@ if (process.env.NODE_ENV !== 'production') {
 app.get('/api/health', (req, res) => {
   res.json({
     success: true,
-    service: 'NexaShift HRMS API',
+    service: 'NexaShift HRMS API (PostgreSQL)',
     timestamp: new Date().toISOString(),
   });
 });
 
-// Ensure MongoDB is connected on serverless requests (except /api/health)
+// Ensure PostgreSQL schema is initialized on serverless requests
 app.use('/api', async (req, res, next) => {
   if (req.path === '/health') return next();
   try {

@@ -1,7 +1,10 @@
-const Employee = require('../models/Employee');
-const Attendance = require('../models/Attendance');
-const Task = require('../models/Task');
-const DailyWorkReport = require('../models/DailyWorkReport');
+const {
+  query,
+  mapEmployee,
+  mapAttendance,
+  mapTask,
+  mapReport,
+} = require('./pgStore');
 const {
   REPORT_TYPES,
   REPORT_TYPE_LABELS,
@@ -19,11 +22,6 @@ const {
   isValidDateString,
 } = require('./dateUtils');
 
-/**
- * Computes a task-based productivity score (NOT login-duration based).
- * - 75% weight: Task completion (+ partial credit for in-progress work)
- * - 25% weight: Daily work report submission consistency
- */
 const computeTaskProductivity = ({ completed, inProgress, pending, assigned, submittedReports, expectedDays }) => {
   const totalTasks = Math.max(assigned || 0, completed + inProgress + pending);
   const taskCompletionRate = totalTasks > 0 ? Math.round((completed / totalTasks) * 100) : 0;
@@ -64,10 +62,6 @@ const resolveDateWindow = (reportType, startDate, endDate) => {
   return getMonthRange(today);
 };
 
-/**
- * Single source of truth for Reports page preview, PDF generation, and Excel export.
- * All records come strictly from MongoDB.
- */
 const buildReportData = async ({ reportType, employeeId, startDate, endDate, shop }) => {
   const type = Object.values(REPORT_TYPES).includes(reportType)
     ? reportType
@@ -75,54 +69,63 @@ const buildReportData = async ({ reportType, employeeId, startDate, endDate, sho
   const window = resolveDateWindow(type, startDate, endDate);
   const generatedAt = new Date();
 
-  const employeeFilter = {};
+  const conds = [];
+  const params = [];
   if (shop && shop !== 'all') {
-    employeeFilter.shop = shop;
+    params.push(shop);
+    conds.push(`shop = $${params.length}`);
   }
   if (employeeId && employeeId !== 'all') {
-    employeeFilter._id = employeeId;
+    params.push(employeeId);
+    conds.push(`id = $${params.length}`);
   } else {
-    employeeFilter.status = EMPLOYEE_STATUS.ACTIVE;
+    params.push(EMPLOYEE_STATUS.ACTIVE);
+    conds.push(`status = $${params.length}`);
   }
 
-  const employees = await Employee.find(employeeFilter).sort({ employeeId: 1 }).lean();
+  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+  const empRes = await query(`SELECT * FROM employees ${where} ORDER BY employee_id ASC`, params);
+  const employees = empRes.rows.map(mapEmployee);
   const empIds = employees.map((e) => e._id);
 
-  const [attendances, reports, tasks] = await Promise.all([
-    Attendance.find({
-      employee: { $in: empIds },
-      date: { $gte: window.startDate, $lte: window.endDate },
-    })
-      .sort({ date: -1 })
-      .lean(),
-    DailyWorkReport.find({
-      employee: { $in: empIds },
-      reportDate: { $gte: window.startDate, $lte: window.endDate },
-    })
-      .populate('managerReviewedBy', 'fullName role')
-      .sort({ reportDate: -1 })
-      .lean(),
-    Task.find({
-      employee: { $in: empIds },
-      assignedDate: { $gte: window.startDate, $lte: window.endDate },
-    })
-      .sort({ assignedDate: -1, createdAt: -1 })
-      .lean(),
-  ]);
+  const [attRes, repRes, taskRes] = empIds.length
+    ? await Promise.all([
+        query('SELECT * FROM attendances WHERE employee_id = ANY($1) AND date >= $2 AND date <= $3 ORDER BY date DESC', [
+          empIds,
+          window.startDate,
+          window.endDate,
+        ]),
+        query(
+          `SELECT r.*, u.full_name AS reviewer_name, u.role AS reviewer_role FROM daily_work_reports r
+           LEFT JOIN users u ON r.manager_reviewed_by = u.id
+           WHERE r.employee_id = ANY($1) AND r.report_date >= $2 AND r.report_date <= $3 ORDER BY r.report_date DESC`,
+          [empIds, window.startDate, window.endDate]
+        ),
+        query(
+          'SELECT * FROM tasks WHERE employee_id = ANY($1) AND assigned_date >= $2 AND assigned_date <= $3 ORDER BY assigned_date DESC, created_at DESC',
+          [empIds, window.startDate, window.endDate]
+        ),
+      ])
+    : [{ rows: [] }, { rows: [] }, { rows: [] }];
+
+  const attendances = attRes.rows.map((a) => mapAttendance(a));
+  const reports = repRes.rows.map((r) =>
+    mapReport(r, null, r.reviewer_name ? { _id: r.manager_reviewed_by, fullName: r.reviewer_name, role: r.reviewer_role } : null)
+  );
+  const tasks = taskRes.rows.map((t) => mapTask(t));
 
   const attByEmp = new Map();
   const repByEmp = new Map();
   const taskByEmp = new Map();
   empIds.forEach((id) => {
-    const key = String(id);
-    attByEmp.set(key, []);
-    repByEmp.set(key, []);
-    taskByEmp.set(key, []);
+    attByEmp.set(id, []);
+    repByEmp.set(id, []);
+    taskByEmp.set(id, []);
   });
 
-  attendances.forEach((a) => attByEmp.get(String(a.employee))?.push(a));
-  reports.forEach((r) => repByEmp.get(String(r.employee))?.push(r));
-  tasks.forEach((t) => taskByEmp.get(String(t.employee))?.push(t));
+  attendances.forEach((a) => attByEmp.get(a.employee)?.push(a));
+  reports.forEach((r) => repByEmp.get(r.employee)?.push(r));
+  tasks.forEach((t) => taskByEmp.get(t.employee)?.push(t));
 
   const todayStr = formatDateISO();
   const effectiveEndForDays = window.endDate > todayStr ? todayStr : window.endDate;
@@ -131,30 +134,21 @@ const buildReportData = async ({ reportType, employeeId, startDate, endDate, sho
       ? getWorkingDaysInRange(window.startDate, effectiveEndForDays).length || 1
       : 1;
 
-  // Build rows tailored to each report type
   let rows = [];
   let summary = {};
   let singleEmployee = null;
-  let singleReport = null;
-  let singleAttendance = null;
 
   if (type === REPORT_TYPES.INDIVIDUAL_DAILY) {
     singleEmployee = employees[0] || null;
     if (singleEmployee) {
-      const key = String(singleEmployee._id);
-      singleReport = (repByEmp.get(key) || [])[0] || null;
-      singleAttendance = (attByEmp.get(key) || [])[0] || null;
+      const key = singleEmployee._id;
+      const singleReport = (repByEmp.get(key) || [])[0] || null;
+      const singleAttendance = (attByEmp.get(key) || [])[0] || null;
       const empTasks = taskByEmp.get(key) || [];
 
-      const completedTasks = singleReport
-        ? singleReport.tasksCompleted || []
-        : empTasks.filter((t) => t.status === TASK_STATUS.COMPLETED);
-      const pendingTasks = singleReport
-        ? singleReport.tasksPending || []
-        : empTasks.filter((t) => t.status === TASK_STATUS.PENDING);
-      const inProgressTasks = singleReport
-        ? singleReport.workInProgress || []
-        : empTasks.filter((t) => t.status === TASK_STATUS.IN_PROGRESS);
+      const completedTasks = singleReport ? singleReport.tasksCompleted || [] : empTasks.filter((t) => t.status === TASK_STATUS.COMPLETED);
+      const pendingTasks = singleReport ? singleReport.tasksPending || [] : empTasks.filter((t) => t.status === TASK_STATUS.PENDING);
+      const inProgressTasks = singleReport ? singleReport.workInProgress || [] : empTasks.filter((t) => t.status === TASK_STATUS.IN_PROGRESS);
 
       const metrics = computeTaskProductivity({
         completed: completedTasks.length,
@@ -171,6 +165,8 @@ const buildReportData = async ({ reportType, employeeId, startDate, endDate, sho
           reportId: singleReport?._id || null,
           employeeId: singleEmployee.employeeId,
           employeeName: singleEmployee.name,
+          shop: singleEmployee.shop || '-',
+          shopLocation: SHOP_LOCATIONS[singleEmployee.shop] || singleEmployee.shop || '-',
           department: singleEmployee.department,
           designation: singleEmployee.designation,
           email: singleEmployee.email,
@@ -216,31 +212,18 @@ const buildReportData = async ({ reportType, employeeId, startDate, endDate, sho
     let totalInProgress = 0;
 
     rows = employees.map((emp) => {
-      const key = String(emp._id);
+      const key = emp._id;
       const rep = (repByEmp.get(key) || []).find((r) => r.reportDate === window.startDate) || null;
       const att = (attByEmp.get(key) || []).find((a) => a.date === window.startDate) || null;
       const empTasks = (taskByEmp.get(key) || []).filter((t) => t.assignedDate === window.startDate);
 
-      const completed = rep
-        ? rep.tasksCompleted?.length || 0
-        : empTasks.filter((t) => t.status === TASK_STATUS.COMPLETED).length;
-      const pending = rep
-        ? rep.tasksPending?.length || 0
-        : empTasks.filter((t) => t.status === TASK_STATUS.PENDING).length;
-      const inProgress = rep
-        ? rep.workInProgress?.length || 0
-        : empTasks.filter((t) => t.status === TASK_STATUS.IN_PROGRESS).length;
+      const completed = rep ? rep.tasksCompleted?.length || 0 : empTasks.filter((t) => t.status === TASK_STATUS.COMPLETED).length;
+      const pending = rep ? rep.tasksPending?.length || 0 : empTasks.filter((t) => t.status === TASK_STATUS.PENDING).length;
+      const inProgress = rep ? rep.workInProgress?.length || 0 : empTasks.filter((t) => t.status === TASK_STATUS.IN_PROGRESS).length;
 
       if (rep) submittedCount += 1;
       const attStatus = att?.status || ATTENDANCE_STATUS.ABSENT;
-      if (
-        [
-          ATTENDANCE_STATUS.PRESENT,
-          ATTENDANCE_STATUS.LATE,
-          ATTENDANCE_STATUS.ACTIVE,
-          ATTENDANCE_STATUS.HALF_DAY,
-        ].includes(attStatus)
-      ) {
+      if ([ATTENDANCE_STATUS.PRESENT, ATTENDANCE_STATUS.LATE, ATTENDANCE_STATUS.ACTIVE, ATTENDANCE_STATUS.HALF_DAY].includes(attStatus)) {
         presentCount += 1;
       }
 
@@ -304,30 +287,28 @@ const buildReportData = async ({ reportType, employeeId, startDate, endDate, sho
     let sumProductivity = 0;
 
     rows = employees.map((emp) => {
-      const key = String(emp._id);
+      const key = emp._id;
       const empReps = repByEmp.get(key) || [];
       const empAtts = attByEmp.get(key) || [];
       const empTasks = taskByEmp.get(key) || [];
 
-      const presentDays = empAtts.filter(
-        (a) => a.status === ATTENDANCE_STATUS.PRESENT || a.status === ATTENDANCE_STATUS.HALF_DAY
-      ).length;
+      const presentDays = empAtts.filter((a) => [ATTENDANCE_STATUS.PRESENT, ATTENDANCE_STATUS.LATE, ATTENDANCE_STATUS.ACTIVE, ATTENDANCE_STATUS.HALF_DAY].includes(a.status)).length;
       const absentDays = empAtts.filter((a) => a.status === ATTENDANCE_STATUS.ABSENT).length;
       const leaveDays = empAtts.filter((a) => a.status === ATTENDANCE_STATUS.ON_LEAVE).length;
       const totalMinutes = empAtts.reduce((acc, a) => acc + (a.workDurationMinutes || 0), 0);
 
-      // Prefer actual Tasks collection counts, falling back to embedded report lists if tasks aren't duplicated
-      const completedFromTasks = empTasks.filter((t) => t.status === TASK_STATUS.COMPLETED).length;
-      const pendingFromTasks = empTasks.filter((t) => t.status === TASK_STATUS.PENDING).length;
-      const inProgressFromTasks = empTasks.filter((t) => t.status === TASK_STATUS.IN_PROGRESS).length;
-
-      const completedFromReps = empReps.reduce((acc, r) => acc + (r.tasksCompleted?.length || 0), 0);
-      const pendingFromReps = empReps.reduce((acc, r) => acc + (r.tasksPending?.length || 0), 0);
-      const inProgressFromReps = empReps.reduce((acc, r) => acc + (r.workInProgress?.length || 0), 0);
-
-      const completed = Math.max(completedFromTasks, completedFromReps);
-      const pending = Math.max(pendingFromTasks, pendingFromReps);
-      const inProgress = Math.max(inProgressFromTasks, inProgressFromReps);
+      const completed = Math.max(
+        empTasks.filter((t) => t.status === TASK_STATUS.COMPLETED).length,
+        empReps.reduce((acc, r) => acc + (r.tasksCompleted?.length || 0), 0)
+      );
+      const pending = Math.max(
+        empTasks.filter((t) => t.status === TASK_STATUS.PENDING).length,
+        empReps.reduce((acc, r) => acc + (r.tasksPending?.length || 0), 0)
+      );
+      const inProgress = Math.max(
+        empTasks.filter((t) => t.status === TASK_STATUS.IN_PROGRESS).length,
+        empReps.reduce((acc, r) => acc + (r.workInProgress?.length || 0), 0)
+      );
       const assigned = empReps.reduce((acc, r) => acc + (r.tasksAssigned || 0), 0);
 
       const metrics = computeTaskProductivity({
@@ -340,19 +321,6 @@ const buildReportData = async ({ reportType, employeeId, startDate, endDate, sho
       });
 
       const latestReport = empReps[0] || null;
-      const completedItems = empTasks
-        .filter((t) => t.status === TASK_STATUS.COMPLETED)
-        .slice(0, 5)
-        .map((t) => ({ title: t.title, description: t.description }));
-      const pendingItems = empTasks
-        .filter((t) => t.status === TASK_STATUS.PENDING)
-        .slice(0, 5)
-        .map((t) => ({ title: t.title, description: t.description }));
-      const inProgressItems = empTasks
-        .filter((t) => t.status === TASK_STATUS.IN_PROGRESS)
-        .slice(0, 5)
-        .map((t) => ({ title: t.title, description: t.description }));
-
       totalCompleted += completed;
       totalPending += pending;
       totalInProgress += inProgress;
@@ -381,16 +349,15 @@ const buildReportData = async ({ reportType, employeeId, startDate, endDate, sho
         inProgressCount: inProgress,
         taskCompletionRate: metrics.taskCompletionRate,
         productivityScore: metrics.productivityScore,
-        completedTasks: completedItems,
-        pendingTasks: pendingItems,
-        inProgressTasks: inProgressItems,
+        completedTasks: empTasks.filter((t) => t.status === TASK_STATUS.COMPLETED).slice(0, 5),
+        pendingTasks: empTasks.filter((t) => t.status === TASK_STATUS.PENDING).slice(0, 5),
+        inProgressTasks: empTasks.filter((t) => t.status === TASK_STATUS.IN_PROGRESS).slice(0, 5),
         employeeRemarks: latestReport?.employeeRemarks || '-',
         managerRemarks: latestReport?.managerRemarks || '-',
       };
     });
 
     rows.sort((a, b) => b.productivityScore - a.productivityScore);
-
     summary = {
       totalEmployees: employees.length,
       workingDays,
@@ -401,7 +368,7 @@ const buildReportData = async ({ reportType, employeeId, startDate, endDate, sho
       avgProductivity: employees.length ? Math.round(sumProductivity / employees.length) : 0,
     };
   } else if (type === REPORT_TYPES.ATTENDANCE) {
-    const empMap = new Map(employees.map((e) => [String(e._id), e]));
+    const empMap = new Map(employees.map((e) => [e._id, e]));
     let presentCount = 0;
     let lateCount = 0;
     let absentCount = 0;
@@ -409,11 +376,9 @@ const buildReportData = async ({ reportType, employeeId, startDate, endDate, sho
     let leaveCount = 0;
 
     if (window.startDate === window.endDate) {
-      // Single day: include every employee even if no record exists
       rows = employees.map((emp) => {
-        const key = String(emp._id);
-        const att = (attByEmp.get(key) || [])[0] || null;
-        const rep = (repByEmp.get(key) || [])[0] || null;
+        const att = (attByEmp.get(emp._id) || [])[0] || null;
+        const rep = (repByEmp.get(emp._id) || [])[0] || null;
         const status = att?.status || ATTENDANCE_STATUS.ABSENT;
         if (status === ATTENDANCE_STATUS.PRESENT || status === ATTENDANCE_STATUS.ACTIVE) presentCount += 1;
         else if (status === ATTENDANCE_STATUS.LATE) lateCount += 1;
@@ -444,38 +409,40 @@ const buildReportData = async ({ reportType, employeeId, startDate, endDate, sho
         };
       });
     } else {
-      rows = attendances.map((att) => {
-        const emp = empMap.get(String(att.employee));
-        if (!emp) return null;
-        if (att.status === ATTENDANCE_STATUS.PRESENT || att.status === ATTENDANCE_STATUS.ACTIVE) presentCount += 1;
-        else if (att.status === ATTENDANCE_STATUS.LATE) lateCount += 1;
-        else if (att.status === ATTENDANCE_STATUS.HALF_DAY) halfDayCount += 1;
-        else if (att.status === ATTENDANCE_STATUS.ON_LEAVE) leaveCount += 1;
-        else absentCount += 1;
+      rows = attendances
+        .map((att) => {
+          const emp = empMap.get(att.employee);
+          if (!emp) return null;
+          if (att.status === ATTENDANCE_STATUS.PRESENT || att.status === ATTENDANCE_STATUS.ACTIVE) presentCount += 1;
+          else if (att.status === ATTENDANCE_STATUS.LATE) lateCount += 1;
+          else if (att.status === ATTENDANCE_STATUS.HALF_DAY) halfDayCount += 1;
+          else if (att.status === ATTENDANCE_STATUS.ON_LEAVE) leaveCount += 1;
+          else absentCount += 1;
 
-        const matchingRep = (repByEmp.get(String(emp._id)) || []).find((r) => r.reportDate === att.date);
-        return {
-          employeeDbId: emp._id,
-          employeeId: emp.employeeId,
-          employeeName: emp.name,
-          shop: emp.shop || '-',
-          shopLocation: SHOP_LOCATIONS[emp.shop] || emp.shop || '-',
-          department: emp.department,
-          designation: emp.designation,
-          date: att.date,
-          attendanceStatus: att.status,
-          loginTime: att.loginTime || '-',
-          logoutTime: att.logoutTime || '-',
-          workDuration: formatMinutesToHours(att.workDurationMinutes || 0),
-          reportStatus: matchingRep ? matchingRep.status : 'Not Submitted',
-          completedCount: matchingRep?.tasksCompleted?.length || 0,
-          pendingCount: matchingRep?.tasksPending?.length || 0,
-          inProgressCount: matchingRep?.workInProgress?.length || 0,
-          notes: att.notes || '-',
-          employeeRemarks: matchingRep?.employeeRemarks || '-',
-          managerRemarks: matchingRep?.managerRemarks || '-',
-        };
-      }).filter(Boolean);
+          const matchingRep = (repByEmp.get(emp._id) || []).find((r) => r.reportDate === att.date);
+          return {
+            employeeDbId: emp._id,
+            employeeId: emp.employeeId,
+            employeeName: emp.name,
+            shop: emp.shop || '-',
+            shopLocation: SHOP_LOCATIONS[emp.shop] || emp.shop || '-',
+            department: emp.department,
+            designation: emp.designation,
+            date: att.date,
+            attendanceStatus: att.status,
+            loginTime: att.loginTime || '-',
+            logoutTime: att.logoutTime || '-',
+            workDuration: formatMinutesToHours(att.workDurationMinutes || 0),
+            reportStatus: matchingRep ? matchingRep.status : 'Not Submitted',
+            completedCount: matchingRep?.tasksCompleted?.length || 0,
+            pendingCount: matchingRep?.tasksPending?.length || 0,
+            inProgressCount: matchingRep?.workInProgress?.length || 0,
+            notes: att.notes || '-',
+            employeeRemarks: matchingRep?.employeeRemarks || '-',
+            managerRemarks: matchingRep?.managerRemarks || '-',
+          };
+        })
+        .filter(Boolean);
     }
 
     summary = {
@@ -487,36 +454,37 @@ const buildReportData = async ({ reportType, employeeId, startDate, endDate, sho
       absent: absentCount,
     };
   } else if (type === REPORT_TYPES.PENDING_TASKS) {
-    // Also fetch any open pending/in-progress tasks regardless of date if within window or still unresolved
-    const pendingTaskQuery = {
-      employee: { $in: empIds },
-      status: { $in: [TASK_STATUS.PENDING, TASK_STATUS.IN_PROGRESS] },
-      assignedDate: { $gte: window.startDate, $lte: window.endDate },
-    };
-    const pendingTasksList = await Task.find(pendingTaskQuery)
-      .populate('employee', 'employeeId name shop department designation')
-      .populate('report', 'employeeRemarks managerRemarks reportDate status')
-      .sort({ priority: -1, assignedDate: -1 })
-      .lean();
+    const tRes = empIds.length
+      ? await query(
+          `SELECT t.*, e.employee_id AS e_emp_id, e.name AS e_name, e.shop AS e_shop, e.department AS e_dept, e.designation AS e_desig,
+                  r.employee_remarks AS r_emp_rem, r.manager_remarks AS r_mgr_rem, r.status AS r_status
+           FROM tasks t
+           JOIN employees e ON t.employee_id = e.id
+           LEFT JOIN daily_work_reports r ON t.report_id = r.id
+           WHERE t.employee_id = ANY($1) AND t.status IN ($2, $3) AND t.assigned_date >= $4 AND t.assigned_date <= $5
+           ORDER BY t.priority DESC, t.assigned_date DESC`,
+          [empIds, TASK_STATUS.PENDING, TASK_STATUS.IN_PROGRESS, window.startDate, window.endDate]
+        )
+      : { rows: [] };
 
-    rows = pendingTasksList.map((task) => ({
-      taskId: task._id,
-      employeeDbId: task.employee?._id,
-      employeeId: task.employee?.employeeId || 'N/A',
-      employeeName: task.employee?.name || 'Unknown',
-      shop: task.employee?.shop || '-',
-      shopLocation: SHOP_LOCATIONS[task.employee?.shop] || task.employee?.shop || '-',
-      department: task.employee?.department || '-',
-      designation: task.employee?.designation || '-',
+    rows = tRes.rows.map((task) => ({
+      taskId: task.id,
+      employeeDbId: task.employee_id,
+      employeeId: task.e_emp_id || 'N/A',
+      employeeName: task.e_name || 'Unknown',
+      shop: task.e_shop || '-',
+      shopLocation: SHOP_LOCATIONS[task.e_shop] || task.e_shop || '-',
+      department: task.e_dept || '-',
+      designation: task.e_desig || '-',
       title: task.title,
       description: task.description || '-',
       status: task.status,
       priority: task.priority,
-      assignedDate: task.assignedDate,
-      dueDate: task.dueDate || '-',
-      reportStatus: task.report ? task.report.status : 'Not Submitted',
-      employeeRemarks: task.report?.employeeRemarks || '-',
-      managerRemarks: task.report?.managerRemarks || '-',
+      assignedDate: task.assigned_date,
+      dueDate: task.due_date || '-',
+      reportStatus: task.r_status || 'Not Submitted',
+      employeeRemarks: task.r_emp_rem || '-',
+      managerRemarks: task.r_mgr_rem || '-',
     }));
 
     summary = {

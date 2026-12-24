@@ -1,5 +1,6 @@
 const jwt = require('jsonwebtoken');
-const User = require('../models/User');
+const bcrypt = require('bcryptjs');
+const { query, findUserWithEmployee } = require('../utils/pgStore');
 
 const generateToken = (user) =>
   jwt.sign(
@@ -17,12 +18,7 @@ const login = async (req, res, next) => {
     const { identifier, password, portal } = req.body;
     const lookup = String(identifier || '').trim().toLowerCase();
 
-    const user = await User.findOne({
-      $or: [{ username: lookup }, { email: lookup }],
-    })
-      .select('+password')
-      .populate('employee');
-
+    const user = await findUserWithEmployee({ identifier: lookup });
     if (!user) {
       return res.status(401).json({
         success: false,
@@ -44,7 +40,7 @@ const login = async (req, res, next) => {
       });
     }
 
-    const isMatch = await user.comparePassword(password);
+    const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch) {
       return res.status(401).json({
         success: false,
@@ -66,8 +62,9 @@ const login = async (req, res, next) => {
       });
     }
 
+    await query('UPDATE users SET last_login = NOW(), updated_at = NOW() WHERE id = $1', [user._id]);
     user.lastLogin = new Date();
-    await user.save({ validateBeforeSave: false });
+    delete user.password;
 
     const token = generateToken(user);
 
@@ -75,7 +72,7 @@ const login = async (req, res, next) => {
       success: true,
       message: 'Login successful.',
       token,
-      user: user.toJSON(),
+      user,
     });
   } catch (err) {
     next(err);
@@ -84,11 +81,9 @@ const login = async (req, res, next) => {
 
 const getMe = async (req, res, next) => {
   try {
-    const user = await User.findById(req.user._id).populate('employee');
-    res.json({
-      success: true,
-      user,
-    });
+    const user = await findUserWithEmployee({ id: req.user._id });
+    if (user) delete user.password;
+    res.json({ success: true, user });
   } catch (err) {
     next(err);
   }
@@ -97,9 +92,13 @@ const getMe = async (req, res, next) => {
 const changePassword = async (req, res, next) => {
   try {
     const { currentPassword, newPassword } = req.body;
-    const user = await User.findById(req.user._id).select('+password');
+    const resUser = await query('SELECT id, password FROM users WHERE id = $1', [req.user._id]);
+    const row = resUser.rows[0];
+    if (!row) {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
 
-    const isMatch = await user.comparePassword(currentPassword);
+    const isMatch = await bcrypt.compare(currentPassword, row.password);
     if (!isMatch) {
       return res.status(400).json({
         success: false,
@@ -107,8 +106,9 @@ const changePassword = async (req, res, next) => {
       });
     }
 
-    user.password = newPassword;
-    await user.save();
+    const salt = await bcrypt.genSalt(12);
+    const hashed = await bcrypt.hash(newPassword, salt);
+    await query('UPDATE users SET password = $1, updated_at = NOW() WHERE id = $2', [hashed, req.user._id]);
 
     res.json({
       success: true,
