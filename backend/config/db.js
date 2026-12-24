@@ -23,8 +23,13 @@ const getPool = () => {
       ? false
       : { rejectUnauthorized: false },
     max: 5,
-    idleTimeoutMillis: 15000,
-    connectionTimeoutMillis: 8000,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 25000,
+    keepAlive: true,
+  });
+
+  pool.on('error', (err) => {
+    console.error('Unexpected PostgreSQL pool error:', err.message);
   });
 
   return pool;
