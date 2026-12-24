@@ -96,9 +96,7 @@ app.use(errorHandler);
 
 const PORT = process.env.PORT || 5000;
 
-if (process.env.VERCEL) {
-  connectDB();
-} else {
+if (!process.env.VERCEL) {
   connectDB().then(() => {
     app.listen(PORT, () => {
       console.log(`NexaShift HRMS server running on http://localhost:${PORT} [${process.env.NODE_ENV || 'development'}]`);

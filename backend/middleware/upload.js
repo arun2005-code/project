@@ -1,9 +1,12 @@
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const crypto = require('crypto');
 
-const uploadDir = path.resolve(process.cwd(), process.env.UPLOAD_DIR || './uploads');
+const uploadDir = process.env.VERCEL
+  ? path.join(os.tmpdir(), 'nexashift-uploads')
+  : path.resolve(process.cwd(), process.env.UPLOAD_DIR || './uploads');
 if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
