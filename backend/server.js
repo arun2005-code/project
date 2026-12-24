@@ -26,20 +26,23 @@ const allowedOrigins = (process.env.CLIENT_URL || 'http://localhost:5173,http://
   .map((o) => o.trim())
   .filter(Boolean);
 
-app.use(
-  cors({
-    origin: (origin, callback) => {
-      if (!origin || allowedOrigins.includes(origin)) {
-        return callback(null, true);
-      }
-      const err = new Error(`Origin ${origin} not allowed by CORS`);
-      err.statusCode = 403;
-      return callback(err);
-    },
-    credentials: true,
-    exposedHeaders: ['Content-Disposition'],
-  })
-);
+const corsOptions = {
+  origin: (origin, callback) => {
+    if (!origin || allowedOrigins.includes(origin) || /\.vercel\.app$/i.test(origin)) {
+      return callback(null, true);
+    }
+    const err = new Error(`Origin ${origin} not allowed by CORS`);
+    err.statusCode = 403;
+    return callback(err);
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  exposedHeaders: ['Content-Disposition'],
+};
+
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
 
 // Rate limiting on auth login endpoint
 const loginLimiter = rateLimit({
@@ -61,9 +64,20 @@ if (process.env.NODE_ENV !== 'production') {
 app.get('/api/health', (req, res) => {
   res.json({
     success: true,
-    service: 'GopiTech HRMS API',
+    service: 'NexaShift HRMS API',
     timestamp: new Date().toISOString(),
   });
+});
+
+// Ensure MongoDB is connected on serverless requests (except /api/health)
+app.use('/api', async (req, res, next) => {
+  if (req.path === '/health') return next();
+  try {
+    await connectDB();
+    return next();
+  } catch (err) {
+    return next(err);
+  }
 });
 
 // API Routes
